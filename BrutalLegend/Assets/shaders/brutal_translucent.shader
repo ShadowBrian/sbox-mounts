@@ -10,7 +10,7 @@ FEATURES
 
 MODES
 {
-    Forward();
+	Forward();
 }
 
 COMMON
@@ -63,19 +63,20 @@ PS
 	CreateInputTexture2D( Normal, Linear, 8, "NormalizeNormal", "_normal", ",0/,0/0", Default4( 0.5, 0.5, 1, 1 ) );
 	Texture2D g_tNormal < Channel( RGBA, Box( Normal ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
 
-	float g_flRoughness     < Attribute( "g_flRoughness" ); Default( 0.2 ); >;
-	float g_flMetalness     < Attribute( "g_flMetalness" ); Default( 0.0 ); >;
-	float g_flOpacity       < Attribute( "g_flOpacity" ); Default( 1.0 ); >;
+	float g_flRoughness     < Default( 0.2 ); >;
+	float g_flMetalness     < Default( 0.0 ); >;
+	float g_flOpacity       < Default( 1.0 ); >;
+	float3 g_vColorTint     < Default3( 1.0, 1.0, 1.0 ); >;
 
 	float4 MainPs( PixelInput i ) : SV_Target0
 	{
-		Material m = Material::Init();
+		Material m = Material::Init( i );
 
 		float2 uv = i.vTextureCoords.xy;
 		float4 texColor = Tex2DS( g_tColor, g_sSampler0, uv );
 
-		m.Albedo = texColor.rgb;
-		m.Normal = i.vNormalWs;
+		m.Albedo = texColor.rgb * g_vColorTint;
+		m.Normal = normalize( i.vNormalWs );
 		m.TextureCoords = uv;
 
 		m.Roughness = saturate( g_flRoughness );

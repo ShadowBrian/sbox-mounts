@@ -10,8 +10,8 @@ FEATURES
 
 MODES
 {
-    Forward();
-    Depth();
+	Forward();
+	Depth();
 }
 
 COMMON
@@ -44,6 +44,7 @@ PS
 {
 	#include "common/pixel.hlsl"
 
+	BoolAttribute( alphatest, true );
 	RenderState( CullMode, NONE );
 
 	SamplerState g_sSampler0 < Filter( Anisotropic ); AddressU( WRAP ); AddressV( WRAP ); >;
@@ -57,30 +58,27 @@ PS
 	CreateInputTexture2D( Ramp, Srgb, 8, "None", "_ramp", ",0/,0/0", Default4( 1.00, 1.00, 1.00, 1.00 ) );
 	Texture2D g_tRamp < Channel( RGBA, Box( Ramp ), Srgb ); OutputFormat( DXT5 ); SrgbRead( true ); >;
 
-	float3 g_vHairColor     < Attribute( "g_vHairColor" ); Default3( 0.5, 0.5, 0.5 ); >;
-	float g_flRoughness     < Attribute( "g_flRoughness" ); Default( 0.70 ); >;
-	float g_flAlphaTest     < Attribute( "g_flAlphaTest" ); Default( 0.05 ); >;
-	float g_flHasNormal     < Attribute( "g_flHasNormal" ); Default( 1.0 ); >;
-	float g_bDxt5nm         < Attribute( "g_bDxt5nm" ); Default( 1.0 ); >;
+	float3 g_vHairColor     < Default3( 0.5, 0.5, 0.5 ); >;
+	float g_flRoughness     < Default( 0.70 ); >;
+	float g_flAlphaTest     < Default( 0.05 ); >;
+	float g_flHasNormal     < Default( 1.0 ); >;
+	float g_bDxt5nm         < Default( 1.0 ); >;
 
 	float4 MainPs( PixelInput i ) : SV_Target0
 	{
 		float2 uv = i.vTextureCoords.xy;
 		float4 util = Tex2DS( g_tColor, g_sSampler0, uv );
 
-		// Gentle alpha cutout — only discard the transparent background, keeping soft strands intact
 		if ( g_flAlphaTest > 0.0f )
 		{
 			clip( util.a - g_flAlphaTest );
 		}
 
-		Material m = Material::Init();
+		Material m = Material::Init( i );
 
-		float3 worldNormal = i.vNormalWs;
+		float3 worldNormal = normalize( i.vNormalWs );
 		if ( g_flHasNormal > 0.5f )
 		{
-			// Buddha hair normal maps are BC3/DXT5nm: X in A, Y in G. Do not guess per-texel —
-			// mixing RGB and DXT5nm decoding within one sheet produces shiny streaks.
 			float4 normSample = Tex2DS( g_tNormal, g_sSampler0, uv );
 			float3 nTS;
 			if ( g_bDxt5nm > 0.5f )
@@ -94,7 +92,7 @@ PS
 				nTS = normSample.xyz * 2.0 - 1.0;
 			}
 
-			worldNormal = TransformNormal( nTS, i.vNormalWs, i.vTangentUWs, i.vTangentVWs );
+			worldNormal = normalize( TransformNormal( nTS, i.vNormalWs, i.vTangentUWs, i.vTangentVWs ) );
 		}
 
 		m.Normal = worldNormal;
@@ -102,7 +100,6 @@ PS
 		m.WorldTangentV = i.vTangentVWs;
 		m.TextureCoords = uv;
 
-		// Sample the hair color ramp (defaults to white if no ramp), tinted by the per-character DiffuseColor
 		float3 rampColor = Tex2DS( g_tRamp, g_sSampler0, float2( util.r, 0.5 ) ).rgb;
 		float strandDepth = lerp( 0.85, 1.15, util.g );
 		m.Albedo = rampColor * g_vHairColor * strandDepth;
