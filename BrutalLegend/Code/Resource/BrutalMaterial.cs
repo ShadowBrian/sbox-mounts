@@ -99,10 +99,10 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 				shaderPath = "shaders/brutal_hair.shader";
 				gloss = null;
 				metalness = 0.0f;
-				roughness = 0.80f;
+				roughness = 0.58f;
 				hairColor = ParseVec3( text, "DiffuseColor", new Vector3( 0.35f, 0.30f, 0.25f ) );
 				hairRamp = host.GetOrLoadTexture( ParseRef( text, "Ramp1Texture" ) );
-				alphaTest = matLower.Contains( "hairsheet" ) ? 0.01f : 0.0f;
+				alphaTest = 0.42f;
 			}
 			// 3. Translucent materials (kBLEND_Alpha: veils, glass, etc.).
 			else if ( blendMode.Equals( "kBLEND_Alpha", StringComparison.OrdinalIgnoreCase )

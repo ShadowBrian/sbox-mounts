@@ -59,6 +59,13 @@ sealed class BrutalNpcPrefab( BrutalNpcDefinition def ) : ResourceLoader<BrutalL
 			renderer.UseAnimGraph = false;
 			renderer.Sequence.Blending = true;
 
+			if ( BrutalHairPhysics.HasHairChains( model ) )
+			{
+				renderer.CreateBoneObjects = true;
+				var hair = go.AddComponent<BrutalHairPhysics>();
+				hair.Renderer = renderer;
+			}
+
 			if ( attachments is not null )
 			{
 				foreach ( var (spec, attModel) in attachments )
@@ -103,22 +110,60 @@ sealed class BrutalNpcPrefab( BrutalNpcDefinition def ) : ResourceLoader<BrutalL
 
 			go.AddComponent<ModelHitboxes>().Renderer = renderer;
 
+			// Derive collision hull from actual model bounds so giant NPCs (Hextadon, Bleeding Death,
+			// Queen Spider, Warfather, Tollusk, Doviculus, etc.) get accurate physics boxes.
+			var bounds = model.Bounds;
+			float height = bounds.Size.z > 8f
+				? Math.Clamp( bounds.Size.z, MathF.Min( def.CapsuleHeight, 32f ), 360f )
+				: def.CapsuleHeight;
+			float depth = bounds.Size.x;
+			float span = bounds.Size.y;
+			bool isWideBeast = !def.ModelPath.Contains( "/bipeds/", StringComparison.OrdinalIgnoreCase )
+				&& (depth > height * 1.1f || span > height * 1.1f);
+
+			float radius;
 			var hull = new GameObject( go, true, "Collider" );
 			hull.Tags.Add( "playercontroller" );
-			var capsule = hull.AddComponent<CapsuleCollider>();
-			capsule.Radius = def.CapsuleRadius;
-			capsule.Start = Vector3.Up * def.CapsuleRadius;
-			capsule.End = Vector3.Up * MathF.Max( def.CapsuleRadius + 4f, def.CapsuleHeight - def.CapsuleRadius );
+
+			if ( isWideBeast )
+			{
+				// Quadrupeds and spiders are longer/wider than they are tall: use a snug BoxCollider.
+				var boxSize = new Vector3(
+					Math.Clamp( depth * 0.82f, def.CapsuleRadius * 2f, 320f ),
+					Math.Clamp( span * 0.72f, def.CapsuleRadius * 2f, 320f ),
+					Math.Clamp( height * 0.90f, 24f, 320f ) );
+				var box = hull.AddComponent<BoxCollider>();
+				box.Center = new Vector3( bounds.Center.x, bounds.Center.y, MathF.Max( boxSize.z * 0.5f, bounds.Center.z + groundLift ) );
+				box.Scale = boxSize;
+				radius = Math.Clamp( MathF.Max( boxSize.x, boxSize.y ) * 0.42f, def.CapsuleRadius, 128f );
+			}
+			else
+			{
+				// Bipeds: derive torso width from depth (X) and height rather than T-pose arm span (Y).
+				float torsoWidth = MathF.Max( depth * 0.95f, height * 0.36f );
+				if ( span > 1f )
+					torsoWidth = MathF.Min( torsoWidth, MathF.Max( depth * 0.95f, span * 0.55f ) );
+				radius = Math.Clamp( torsoWidth * 0.5f, def.CapsuleRadius, 96f );
+
+				var capsule = hull.AddComponent<CapsuleCollider>();
+				capsule.Radius = radius;
+				capsule.Start = Vector3.Up * radius;
+				capsule.End = Vector3.Up * MathF.Max( radius + 4f, height - radius );
+			}
 
 			var body = go.AddComponent<Rigidbody>();
 			body.MotionEnabled = false;
 			body.EnableImpactDamage = false;
 			body.CollisionEventsEnabled = true;
+			body.AngularDamping = 2f;
+			body.LinearDamping = 0.5f;
 			body.Locking = new PhysicsLock { Pitch = true, Roll = true };
 
 			var agent = go.AddComponent<NavMeshAgent>();
-			agent.Radius = def.CapsuleRadius;
-			agent.Height = def.CapsuleHeight;
+			agent.Radius = radius;
+			agent.Height = height;
+			agent.Acceleration = 2000f;
+			agent.MaxSpeed = def.RunSpeed;
 
 			var navigation = go.AddComponent<NavigationLayer>();
 			navigation.MovementMode = NavigationLayer.MovementModes.Kinematic;
@@ -136,11 +181,11 @@ sealed class BrutalNpcPrefab( BrutalNpcDefinition def ) : ResourceLoader<BrutalL
 			npc.Faction = BrutalFactions.ToFactionId( def.Faction );
 			npc.MaxHealth = def.MaxHealth;
 			npc.Health = def.MaxHealth;
-			npc.EyeHeight = def.EyeHeight;
+			npc.EyeHeight = MathF.Max( def.EyeHeight, height * 0.80f );
 			npc.WalkSpeed = def.WalkSpeed;
 			npc.RunSpeed = def.RunSpeed;
 			npc.AttackDamage = def.AttackDamage;
-			npc.AttackRange = def.AttackRange;
+			npc.AttackRange = MathF.Max( def.AttackRange, radius + 54f );
 			npc.AttackCooldown = def.AttackCooldown;
 			npc.HitDelayFraction = def.HitDelayFraction;
 			npc.Renderer = renderer;

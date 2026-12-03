@@ -63,6 +63,10 @@ public sealed class BrutalNpc : BaseNpc, Component.IPressable
 	protected override void OnStart()
 	{
 		base.OnStart();
+
+		if ( Networking.IsHost && Components.Get<NavigationLayer>() is { } nav )
+			nav.MovementMode = NavigationLayer.MovementModes.Kinematic;
+
 		_def = BrutalNpcCatalog.Find( NpcId );
 		ResolveAnimations();
 		_observedActionSerial = ActionSerial;
@@ -284,6 +288,17 @@ public sealed class BrutalNpc : BaseNpc, Component.IPressable
 			{
 				att.GameObject.SetParent( ragdoll, keepWorldPosition: true );
 				att.Target = ragdollRenderer;
+			}
+
+			if ( GetComponent<BrutalHairPhysics>() is { } hair && BrutalHairPhysics.HasHairChains( ragdollRenderer.Model ) )
+			{
+				ragdollRenderer.CreateBoneObjects = true;
+				var ragdollHair = ragdoll.AddComponent<BrutalHairPhysics>();
+				ragdollHair.Renderer = ragdollRenderer;
+				ragdollHair.Gravity = hair.Gravity;
+				ragdollHair.Damping = hair.Damping;
+				ragdollHair.RootStiffness = hair.RootStiffness;
+				ragdollHair.TipStiffness = hair.TipStiffness;
 			}
 		}
 
