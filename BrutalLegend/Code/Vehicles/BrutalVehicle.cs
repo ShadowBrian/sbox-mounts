@@ -8,7 +8,7 @@ namespace BrutalLegend;
 /// procedural wheel &amp; steering-wheel bone posing, looping FSB4 engine audio, and roadkill impacts.
 /// </summary>
 [Library( "brutal_vehicle" )]
-public sealed class BrutalVehicle : Component, Component.IPressable, Component.ICollisionListener
+public sealed partial class BrutalVehicle : Component, Component.IPressable, Component.ICollisionListener
 {
 	[Property] public string VehicleId { get; set; }
 	[Property] public SkinnedModelRenderer Renderer { get; set; }
@@ -29,8 +29,10 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		public Vector3 RestPos;
 		public Rotation RestRot;
 		public Vector3 SpinAxis;
+		public float Radius;
 		public bool Steer;
 		public bool Drive;
+		public bool AttachToHandlebars;
 		public float Compression;
 		public float VisualCompression;
 		public float SpinAngle;
@@ -42,6 +44,20 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 	int _steeringWheelBone = -1;
 	Vector3 _steeringWheelRestPos;
 	Rotation _steeringWheelRestRot;
+	int _handlebarBone = -1;
+	Vector3 _handlebarRestPos;
+	Rotation _handlebarRestRot;
+	Vector3 _handlebarAxis = Vector3.Up;
+	int _frShockPivotBone = -1;
+	Vector3 _frShockPivotRestPos;
+	Rotation _frShockPivotRestRot;
+	int _grinderBone = -1;
+	Vector3 _grinderRestPos;
+	Rotation _grinderRestRot;
+	Vector3 _grinderSpinAxis;
+	float _grinderAngle;
+	float _scale = 1f;
+	bool _hasBreatheAnim;
 	bool _wheelsReady;
 
 	float _inputThrottle;
@@ -55,16 +71,27 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 
 	SoundHandle _engineSound;
 	SoundHandle _boostSound;
+	SoundHandle _squealSound;
+	SoundHandle _grinderSound;
+	bool _wasEngineOn;
+	float _lastImpactTime;
+	float _lastGrinderHitTime;
 
 	protected override void OnStart()
 	{
 		base.OnStart();
 		_def = BrutalVehicleCatalog.Find( VehicleId );
+		_scale = _def is not null ? MathF.Max( 0.25f, _def.Scale ) : 1f;
 		_body = GetComponent<Rigidbody>();
 		if ( !Renderer.IsValid() )
 			Renderer = GetComponentInChildren<SkinnedModelRenderer>();
 
+		if ( Renderer.IsValid() && Renderer.GameObject != GameObject )
+			Renderer.GameObject.LocalScale = Vector3.One * _scale;
+
 		InitWheels();
+		SyncSeatPosition();
+		EnsureAccessories();
 
 		if ( Networking.IsHost && _body.IsValid() && _def is not null )
 		{
@@ -75,10 +102,87 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		}
 	}
 
+	void SyncSeatPosition()
+	{
+		if ( _def is null || !Seat.IsValid() || !Renderer.IsValid() || Renderer.Model is null )
+			return;
+
+		var rawBounds = Renderer.Model.Bounds;
+		var scaledBounds = new BBox( rawBounds.Mins * _scale, rawBounds.Maxs * _scale );
+
+		var seatBone = Renderer.Model.Bones.GetBone( _def.SeatBone ) ?? Renderer.Model.Bones.GetBone( "Seat" );
+		const float CitizenSitPelvisOffset = 29f;
+		if ( seatBone is not null )
+			Seat.GameObject.LocalPosition = (seatBone.LocalTransform.Position + _def.SeatOffset) * _scale + Vector3.Down * CitizenSitPelvisOffset;
+
+		if ( Seat.EyePosition.IsValid() )
+			Seat.EyePosition.LocalPosition = new Vector3( 4f, 0f, 52f );
+
+		if ( GetComponent<BoxCollider>() is { } box )
+		{
+			float groundZ = MathF.Max( 0f, scaledBounds.Mins.z );
+			float wheelClearance = MathF.Min( _def.WheelRadius * _scale * 0.85f, scaledBounds.Size.z * 0.35f );
+			var colBox = new BBox(
+				new Vector3( scaledBounds.Mins.x * 0.90f, scaledBounds.Mins.y * 0.85f, groundZ + wheelClearance ),
+				new Vector3( scaledBounds.Maxs.x * 0.90f, scaledBounds.Maxs.y * 0.85f, scaledBounds.Maxs.z * 0.92f )
+			);
+			box.Center = colBox.Center;
+			box.Scale = Vector3.Max( colBox.Size, new Vector3( 36f, 24f, 24f ) );
+		}
+
+		if ( Seat.ExitPoints is null || Seat.ExitPoints.Length == 0 )
+			Seat.ExitPoints = BrutalVehiclePrefab.CreateExitPoints( GameObject, scaledBounds );
+	}
+
+	async void EnsureAccessories()
+	{
+		if ( _def?.Accessories is not { Length: > 0 } || !Renderer.IsValid() )
+			return;
+
+		var mount = BrutalLegendMount.Current;
+		if ( mount is null )
+			return;
+
+		var accParent = Renderer.GameObject;
+		for ( int i = 0; i < _def.Accessories.Length; i++ )
+		{
+			var name = $"Accessory_{i}";
+			if ( accParent.Children.Any( c => c.Name == name ) )
+				continue;
+
+			var model = await Model.LoadAsync( $"mount://{mount.Ident}/{_def.Accessories[i]}.vmdl" );
+			if ( model is null || model.IsError || !IsValid || !Renderer.IsValid() )
+				continue;
+
+			var accGo = new GameObject( accParent, true, name );
+			if ( model.BoneCount > 0 )
+			{
+				var accSkinned = accGo.AddComponent<SkinnedModelRenderer>();
+				accSkinned.Model = model;
+				accSkinned.UseAnimGraph = false;
+				accSkinned.BoneMergeTarget = Renderer;
+			}
+			else
+			{
+				var accStatic = accGo.AddComponent<ModelRenderer>();
+				accStatic.Model = model;
+			}
+		}
+	}
+
+	protected override void OnDisabled()
+	{
+		ReleaseDriverIk();
+		base.OnDisabled();
+	}
+
 	protected override void OnDestroy()
 	{
+		ReleaseDriverIk();
 		_engineSound?.Stop();
 		_boostSound?.Stop();
+		_squealSound?.Stop();
+		_grinderSound?.Stop();
 		base.OnDestroy();
 	}
 
@@ -118,14 +222,18 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 			var rot = rest.Rotation;
 			// Pick whichever bone axis runs closest to vehicle-left (+Y) so spin always rolls forward.
 			var axle = FindLeftAxis( rot );
+			// Derive each wheel's actual radius from its scaled axle height above the z=0 ground plane
+			// so vehicles with smaller front wheels, huge rear wheels, or giant stage wheels sit flush.
+			float wheelRadius = MathF.Max( 6f, rest.Position.z * _scale );
 
 			_wheels.Add( new WheelState
 			{
 				BoneIndex = bone.Index,
 				BoneName = boneName,
-				RestPos = rest.Position,
+				RestPos = rest.Position * _scale,
 				RestRot = rot,
 				SpinAxis = axle,
+				Radius = wheelRadius,
 				Steer = i < _def.SteerWheels.Length && _def.SteerWheels[i],
 				Drive = i < _def.DriveWheels.Length && _def.DriveWheels[i]
 			} );
@@ -134,8 +242,52 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		if ( !string.IsNullOrEmpty( _def.SteeringWheelBone ) && model.Bones.GetBone( _def.SteeringWheelBone ) is { } sw )
 		{
 			_steeringWheelBone = sw.Index;
-			_steeringWheelRestPos = sw.LocalTransform.Position;
+			_steeringWheelRestPos = sw.LocalTransform.Position * _scale;
 			_steeringWheelRestRot = sw.LocalTransform.Rotation;
+		}
+
+		if ( !string.IsNullOrEmpty( _def.HandlebarBone ) && model.Bones.GetBone( _def.HandlebarBone ) is { } hb )
+		{
+			_handlebarBone = hb.Index;
+			_handlebarRestPos = hb.LocalTransform.Position * _scale;
+			_handlebarRestRot = hb.LocalTransform.Rotation;
+			_handlebarAxis = Vector3.Up;
+
+			// Attach the front steering wheel (and lower fork slider, if present) to the raked handlebar axis
+			// so handlebars, upper fork, lower fork, and front wheel turn together as one rigid assembly.
+			var frontWheel = _wheels.FirstOrDefault( w => w.Steer );
+			if ( frontWheel is not null )
+			{
+				var toHead = _handlebarRestPos - frontWheel.RestPos;
+				if ( toHead.LengthSquared > 1f )
+					_handlebarAxis = toHead.Normal;
+				frontWheel.AttachToHandlebars = true;
+			}
+
+			if ( model.Bones.GetBone( "Fr_ShockPivot" ) is { } fsp )
+			{
+				_frShockPivotBone = fsp.Index;
+				_frShockPivotRestPos = fsp.LocalTransform.Position * _scale;
+				_frShockPivotRestRot = fsp.LocalTransform.Rotation;
+			}
+		}
+
+		if ( !string.IsNullOrEmpty( _def.GrinderBone ) && model.Bones.GetBone( _def.GrinderBone ) is { } gr )
+		{
+			_grinderBone = gr.Index;
+			_grinderRestPos = gr.LocalTransform.Position * _scale;
+			_grinderRestRot = gr.LocalTransform.Rotation;
+			_grinderSpinAxis = FindLeftAxis( gr.LocalTransform.Rotation );
+		}
+
+		_hasBreatheAnim = false;
+		for ( int ai = 0; ai < model.AnimationCount; ai++ )
+		{
+			if ( string.Equals( model.GetAnimationName( ai ), "drive_breathe", StringComparison.OrdinalIgnoreCase ) )
+			{
+				_hasBreatheAnim = true;
+				break;
+			}
 		}
 
 		_wheelsReady = _wheels.Count > 0;
@@ -156,6 +308,7 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 
 		PollDriverInput();
 		PoseWheels();
+		UpdateDriverSway();
 		UpdateEngineAudio();
 	}
 
@@ -245,7 +398,8 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 
 		float mass = MathF.Max( 100f, _body.Mass );
 		float perWheelMass = mass / _wheels.Count;
-		float restPlusRadius = _def.SuspensionRest + _def.WheelRadius;
+		float eqCompression = 850f / MathF.Max( 1f, _def.SuspensionStiffness );
+		float maxTravel = MathF.Max( _def.SuspensionRest, eqCompression + 4f );
 		int grounded = 0;
 
 		var compVec = Vector4.Zero;
@@ -253,8 +407,10 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		for ( int i = 0; i < _wheels.Count; i++ )
 		{
 			var w = _wheels[i];
-			var wheelOrigin = tx.PointToWorld( w.RestPos + Vector3.Up * (_def.SuspensionRest * 0.5f) );
-			float rayLen = restPlusRadius + _def.SuspensionRest * 0.5f;
+			float restPlusRadius = eqCompression + w.Radius;
+			float castLift = maxTravel * 0.65f;
+			var wheelOrigin = tx.PointToWorld( w.RestPos + Vector3.Up * castLift );
+			float rayLen = restPlusRadius + castLift;
 
 			var tr = Scene.Trace.Ray( wheelOrigin, wheelOrigin - up * rayLen )
 				.IgnoreGameObjectHierarchy( GameObject )
@@ -268,8 +424,8 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 			}
 
 			grounded++;
-			float distFromRest = tr.Distance - (_def.SuspensionRest * 0.5f);
-			float compression = Math.Clamp( restPlusRadius - distFromRest, 0f, _def.SuspensionRest * 1.45f );
+			float distFromRest = tr.Distance - castLift;
+			float compression = Math.Clamp( restPlusRadius - distFromRest, 0f, maxTravel );
 			w.Compression = compression;
 
 			if ( i == 0 ) compVec.x = compression;
@@ -352,6 +508,65 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		{
 			_body.AngularDamping = 0.6f;
 		}
+
+		if ( _grinderBone >= 0 && occupied )
+			UpdateGrinderDamage( tx );
+	}
+
+	void UpdateGrinderDamage( global::Transform tx )
+	{
+		if ( Time.Now - _lastGrinderHitTime < 0.18f )
+			return;
+
+		// Sweep a capsule across the spinning front spiky roller and shred any IDamageable in its path.
+		var center = tx.PointToWorld( _grinderRestPos );
+		float halfWidth = 135f * _scale;
+		float rollerRadius = 42f * _scale;
+		var leftPt = center + tx.Rotation.Left * halfWidth;
+		var rightPt = center + tx.Rotation.Right * halfWidth;
+
+		var occupant = Seat.IsValid() ? Seat.GetOccupant() : null;
+		var hitSet = new HashSet<GameObject>();
+
+		foreach ( var tr in Scene.Trace.Sphere( rollerRadius, leftPt, rightPt )
+			.IgnoreGameObjectHierarchy( GameObject )
+			.WithoutTags( "trigger" )
+			.RunAll() )
+		{
+			if ( !tr.Hit || !tr.GameObject.IsValid() )
+				continue;
+
+			var other = tr.GameObject;
+			if ( occupant.IsValid() && (other == occupant.GameObject || other.IsDescendant( occupant.GameObject )) )
+				continue;
+
+			var dmg = other.GetComponentInParent<IDamageable>();
+			if ( dmg is null )
+				continue;
+
+			var rootObj = (dmg as Component)?.GameObject ?? other;
+			if ( !hitSet.Add( rootObj ) )
+				continue;
+
+			var info = new DamageInfo
+			{
+				Damage = 65f + MathF.Abs( ForwardSpeed ) * 0.15f,
+				Attacker = occupant.IsValid() ? occupant.GameObject : GameObject,
+				Weapon = GameObject,
+				Origin = center,
+				Position = tr.HitPosition,
+				Impulse = tx.Rotation.Forward * 900f + Vector3.Up * 380f
+			};
+			info.Tags.Add( "vehicle" );
+			info.Tags.Add( "crusher" );
+			dmg.OnDamage( info );
+		}
+
+		if ( hitSet.Count > 0 )
+		{
+			_lastGrinderHitTime = Time.Now;
+			BroadcastImpactSfx( true, 0.85f );
+		}
 	}
 
 	void PoseWheels()
@@ -359,8 +574,29 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		if ( !_wheelsReady || !Renderer.IsValid() )
 			return;
 
+		if ( _hasBreatheAnim )
+		{
+			if ( IsEngineOn )
+			{
+				if ( Renderer.Sequence.Name != "drive_breathe" )
+				{
+					Renderer.Sequence.Name = "drive_breathe";
+					Renderer.Sequence.Looping = true;
+				}
+				Renderer.PlaybackRate = 0.8f + ThrottleAmount * 0.6f + (Boosting ? 0.5f : 0f);
+			}
+			else if ( !string.IsNullOrEmpty( Renderer.Sequence.Name ) )
+			{
+				Renderer.Sequence.Name = null;
+			}
+		}
+
 		var tx = WorldTransform;
-		float radius = MathF.Max( 6f, _def?.WheelRadius ?? 18f );
+		var boneScale = Vector3.One * _scale;
+
+		float eqCompression = 850f / MathF.Max( 1f, _def?.SuspensionStiffness ?? 175f );
+		var forkTurn = _handlebarBone >= 0 ? Rotation.FromAxis( _handlebarAxis, SteerAngle ) : Rotation.Identity;
+		float frontZOffset = 0f;
 
 		for ( int i = 0; i < _wheels.Count; i++ )
 		{
@@ -377,7 +613,7 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 			w.VisualCompression = w.VisualCompression.LerpTo( targetComp, Math.Clamp( Time.Delta * 22f, 0f, 1f ) );
 
 			if ( !Handbraking )
-				w.SpinAngle = (w.SpinAngle + (ForwardSpeed / radius).RadianToDegree() * Time.Delta) % 360f;
+				w.SpinAngle = (w.SpinAngle + (ForwardSpeed / MathF.Max( 6f, w.Radius )).RadianToDegree() * Time.Delta) % 360f;
 
 			var boneObj = Renderer.GetBoneObject( w.BoneIndex );
 			if ( !boneObj.IsValid() )
@@ -385,14 +621,25 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 
 			boneObj.Flags |= GameObjectFlags.ProceduralBone;
 
-			float eqCompression = 850f / MathF.Max( 1f, _def?.SuspensionStiffness ?? 175f );
 			float zOffset = Math.Clamp( w.VisualCompression - eqCompression, -5f, 6f );
-			var steerRot = w.Steer ? Rotation.FromAxis( Vector3.Up, SteerAngle ) : Rotation.Identity;
 			var spinRot = Rotation.FromAxis( w.SpinAxis, w.SpinAngle );
 
-			var localPos = w.RestPos + Vector3.Up * zOffset;
-			var localRot = steerRot * spinRot * w.RestRot;
-			boneObj.WorldTransform = tx.ToWorld( new global::Transform( localPos, localRot ) );
+			Vector3 localPos;
+			Rotation localRot;
+			if ( w.AttachToHandlebars && _handlebarBone >= 0 )
+			{
+				frontZOffset = zOffset;
+				localPos = _handlebarRestPos + forkTurn * (w.RestPos - _handlebarRestPos) + _handlebarAxis * zOffset;
+				localRot = forkTurn * spinRot * w.RestRot;
+			}
+			else
+			{
+				var steerRot = w.Steer ? Rotation.FromAxis( Vector3.Up, SteerAngle ) : Rotation.Identity;
+				localPos = w.RestPos + Vector3.Up * zOffset;
+				localRot = steerRot * spinRot * w.RestRot;
+			}
+
+			boneObj.WorldTransform = new global::Transform( tx.PointToWorld( localPos ), tx.Rotation * localRot, boneScale );
 		}
 
 		if ( _steeringWheelBone >= 0 )
@@ -402,8 +649,65 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 			{
 				swObj.Flags |= GameObjectFlags.ProceduralBone;
 				var turn = Rotation.FromAxis( Vector3.Backward, -SteerAngle * 3.2f );
-				swObj.WorldTransform = tx.ToWorld( new global::Transform( _steeringWheelRestPos, turn * _steeringWheelRestRot ) );
+				swObj.WorldTransform = new global::Transform( tx.PointToWorld( _steeringWheelRestPos ), tx.Rotation * (turn * _steeringWheelRestRot), boneScale );
 			}
+		}
+
+		if ( _handlebarBone >= 0 )
+		{
+			var hbObj = Renderer.GetBoneObject( _handlebarBone );
+			if ( hbObj.IsValid() )
+			{
+				hbObj.Flags |= GameObjectFlags.ProceduralBone;
+				hbObj.WorldTransform = new global::Transform( tx.PointToWorld( _handlebarRestPos ), tx.Rotation * (forkTurn * _handlebarRestRot), boneScale );
+			}
+
+			if ( _frShockPivotBone >= 0 )
+			{
+				var fspObj = Renderer.GetBoneObject( _frShockPivotBone );
+				if ( fspObj.IsValid() )
+				{
+					fspObj.Flags |= GameObjectFlags.ProceduralBone;
+					var fspPos = _handlebarRestPos + forkTurn * (_frShockPivotRestPos - _handlebarRestPos) + _handlebarAxis * frontZOffset;
+					fspObj.WorldTransform = new global::Transform( tx.PointToWorld( fspPos ), tx.Rotation * (forkTurn * _frShockPivotRestRot), boneScale );
+				}
+			}
+		}
+
+		if ( _grinderBone >= 0 )
+		{
+			if ( IsEngineOn )
+				_grinderAngle = (_grinderAngle + (280f + ThrottleAmount * 220f + (Boosting ? 240f : 0f)) * Time.Delta) % 360f;
+
+			var grObj = Renderer.GetBoneObject( _grinderBone );
+			if ( grObj.IsValid() )
+			{
+				grObj.Flags |= GameObjectFlags.ProceduralBone;
+				var spin = Rotation.FromAxis( _grinderSpinAxis, _grinderAngle );
+				grObj.WorldTransform = new global::Transform( tx.PointToWorld( _grinderRestPos ), tx.Rotation * (spin * _grinderRestRot), boneScale );
+			}
+		}
+	}
+
+	void PlayOneShotSfx( string bank, string prefix, float volume = 0.7f, float pitch = 1f )
+	{
+		if ( Application.IsHeadless || string.IsNullOrEmpty( bank ) || string.IsNullOrEmpty( prefix ) )
+			return;
+
+		var mount = BrutalLegendMount.Current;
+		if ( mount is null )
+			return;
+
+		var key = mount.PickSfxKey( bank, prefix );
+		var file = key is not null ? mount.GetOrLoadSoundByKey( key, loop: false ) : null;
+		if ( file is null )
+			return;
+
+		var handle = Sound.PlayFile( file, volume, pitch );
+		if ( handle.IsValid() )
+		{
+			handle.Position = WorldPosition + Vector3.Up * 32f;
+			handle.SpacialBlend = 1f;
 		}
 	}
 
@@ -415,6 +719,15 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 		var mount = BrutalLegendMount.Current;
 		if ( mount is null )
 			return;
+
+		if ( IsEngineOn != _wasEngineOn )
+		{
+			_wasEngineOn = IsEngineOn;
+			if ( IsEngineOn )
+				PlayOneShotSfx( _def.StartBank, _def.StartPrefix, 0.75f );
+			else
+				PlayOneShotSfx( _def.StopBank, _def.StopPrefix, 0.7f );
+		}
 
 		if ( IsEngineOn )
 		{
@@ -458,6 +771,48 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 			{
 				_boostSound.Stop();
 			}
+
+			bool squealing = Handbraking && MathF.Abs( ForwardSpeed ) > 160f;
+			if ( squealing )
+			{
+				if ( !_squealSound.IsValid() )
+				{
+					var skey = mount.PickSfxKey( "Vehicles_Common_RSX", "Vehicle_TireSqueal" );
+					var sfile = skey is not null ? mount.GetOrLoadSoundByKey( skey, loop: true ) : null;
+					if ( sfile is not null )
+					{
+						_squealSound = Sound.PlayFile( sfile, 0.55f, 1f );
+						if ( _squealSound.IsValid() )
+							_squealSound.SpacialBlend = 1f;
+					}
+				}
+				if ( _squealSound.IsValid() )
+					_squealSound.Position = WorldPosition + Vector3.Up * 16f;
+			}
+			else if ( _squealSound.IsValid() )
+			{
+				_squealSound.Stop();
+			}
+
+			if ( _grinderBone >= 0 )
+			{
+				if ( !_grinderSound.IsValid() )
+				{
+					var gkey = mount.PickSfxKey( "A11_Stage", "A11_Stage_rollerspikes" );
+					var gfile = gkey is not null ? mount.GetOrLoadSoundByKey( gkey, loop: true ) : null;
+					if ( gfile is not null )
+					{
+						_grinderSound = Sound.PlayFile( gfile, 0.55f, 1f );
+						if ( _grinderSound.IsValid() )
+							_grinderSound.SpacialBlend = 1f;
+					}
+				}
+				if ( _grinderSound.IsValid() )
+				{
+					_grinderSound.Position = WorldTransform.PointToWorld( _grinderRestPos );
+					_grinderSound.Pitch = 0.9f + ThrottleAmount * 0.25f + (Boosting ? 0.2f : 0f);
+				}
+			}
 		}
 		else
 		{
@@ -465,7 +820,17 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 				_engineSound.Stop();
 			if ( _boostSound.IsValid() )
 				_boostSound.Stop();
+			if ( _squealSound.IsValid() )
+				_squealSound.Stop();
+			if ( _grinderSound.IsValid() )
+				_grinderSound.Stop();
 		}
+	}
+
+	[Rpc.Broadcast]
+	void BroadcastImpactSfx( bool isFlesh, float volume )
+	{
+		PlayOneShotSfx( "Vehicles_Common_RSX", isFlesh ? "Vehicle_Impact_Flesh" : "Vehicle_Impact_Metal", volume, Game.Random.Float( 0.92f, 1.08f ) );
 	}
 
 	void ICollisionListener.OnCollisionStart( Collision collision )
@@ -487,7 +852,20 @@ public sealed class BrutalVehicle : Component, Component.IPressable, Component.I
 
 		var dmg = other.GetComponentInParent<IDamageable>();
 		if ( dmg is null )
+		{
+			if ( speed > 280f && Time.Now - _lastImpactTime > 0.35f )
+			{
+				_lastImpactTime = Time.Now;
+				BroadcastImpactSfx( false, Math.Clamp( speed / 700f, 0.35f, 0.85f ) );
+			}
 			return;
+		}
+
+		if ( Time.Now - _lastImpactTime > 0.2f )
+		{
+			_lastImpactTime = Time.Now;
+			BroadcastImpactSfx( true, Math.Clamp( speed / 600f, 0.45f, 0.9f ) );
+		}
 
 		var dir = _body.Velocity.Normal;
 		float amount = Math.Clamp( speed * 0.28f, 35f, 300f );
