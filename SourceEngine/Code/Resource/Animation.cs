@@ -76,7 +76,11 @@ internal sealed class PickupPoseLoader : ResourceLoader<SourceGameMount>
 		var model = Model.Load( Parent.Path );
 		if ( !model.IsValid() || model.IsError ) return null;
 		var clips = ModelClips.Of( model );
-		var sequence = ModelSequences.Of( model ).All.FirstOrDefault();
+		var sequences = ModelSequences.Of( model );
+		var sequence = sequences.All.FirstOrDefault();
+		// Some carryable props put their first-person hold first. The loose prop uses its world idle.
+		if ( sequence?.Activity?.StartsWith( "ACT_VM_", StringComparison.OrdinalIgnoreCase ) == true )
+			sequence = sequences.Get( "idle" ) ?? sequence;
 		if ( !clips.TryGetValue( sequence?.Name, out var clip ) || clips.Skeleton is null ) return null;
 		var builder = Sandbox.Animation.Graph.Builder;
 		builder.WithSkeleton( clips.Skeleton );
@@ -101,6 +105,8 @@ internal sealed class SkeletonLoader : ResourceLoader<SourceGameMount>
 			builder.AddBone( bone.Name, bone.Local, bone.Parent ?? (animations.HasModelSpaceTargets ? SourceAnimations.ModelSpace : null) );
 		}
 
+		AddActionGripMasks( builder, animations.Bones.Select( b => b.Name ), animations.Clips.Values.Select( c => c.Metadata ) );
+
 		foreach ( var mask in animations.Masks )
 		{
 			var weights = new Dictionary<string, float>();
@@ -115,6 +121,18 @@ internal sealed class SkeletonLoader : ResourceLoader<SourceGameMount>
 
 		return builder.Create( Path );
 	}
+
+	internal static void AddActionGripMasks( Sandbox.Animation.SkeletonBuilder skeleton, IEnumerable<string> bones, IEnumerable<SourceModelSequenceData> sequences )
+	{
+		var targets = sequences.Where( s => s is { Delta: true, IkTargets.Length: > 0 } && s.Activity?.StartsWith( "ACT_VM_" ) == true )
+			.SelectMany( s => s.IkTargets ).Select( t => t.TargetBone ).Distinct();
+		foreach ( var target in targets )
+		{
+			if ( !bones.Contains( target ) ) continue;
+			skeleton.AddBoneMask( target, bones.ToDictionary( name => name, name => name == target ? 1f : 0f ), 0 );
+		}
+	}
+
 }
 
 internal sealed class ClipLoader( string name ) : ResourceLoader<SourceGameMount>

@@ -7,9 +7,11 @@ public abstract partial class SourceGameMount : BaseGameMount
 	public abstract long AppId { get; }
 	public override long? SteamAppId => AppId;
 	public virtual GameRules GameRules { get; } = new();
+	internal virtual float ViewModelFov => ViewModel.DefaultFieldOfView;
 	protected internal virtual ViewModelMotion.Settings ViewModelMovement => ViewModelMotion.Settings.Default;
 	internal virtual bool HasVtxTopology => false;
 	internal virtual bool HasMixedVtxLayouts => false;
+	internal virtual void ConfigureSequenceEvents( SourceModelSequenceData[] sequences ) { }
 	protected abstract string ContentDirectory { get; }
 	internal virtual void PlayNpcEvent( Sandbox.Npcs.BaseNpc npc, SourceModelSequenceData sequence, SourceModelSequenceData.Event evt, AnimationPlayer player ) { }
 
@@ -50,9 +52,10 @@ public abstract partial class SourceGameMount : BaseGameMount
 	{
 		ReplaceIndex( new FileIndex() );
 		IsInstalled = false;
-		IsMounted = false;
 		contentSources = FindContent( context );
-		IsInstalled = contentSources is not null && IndexContent( contentSources );
+		// Finding the installation must not open every archive and map in it. The sources
+		// describe where to look; their files are indexed only when this mount is used.
+		IsInstalled = contentSources is not null && (!contentSources.TryGetNonEnumeratedCount( out var count ) || count > 0);
 	}
 
 	private protected virtual IEnumerable<ContentSource> FindContent( InitializeContext context ) =>
@@ -110,7 +113,6 @@ public abstract partial class SourceGameMount : BaseGameMount
 
 	protected override Task Mount( MountContext context )
 	{
-		IsMounted = false;
 		if ( IsInstalled && index.Resources.Count == 0 && contentSources is not null )
 			IndexContent( contentSources );
 
@@ -135,7 +137,7 @@ public abstract partial class SourceGameMount : BaseGameMount
 				context.Add( ResourceType.Scene, $"{resource.Path}_skybox", new RespawnMapLoader( resource.Path, skybox: true ) );
 		}
 
-		PlayerStarts = PlayerStartClasses.ToHashSet( StringComparer.OrdinalIgnoreCase );
+		PlayerStarts = CommonPlayerStarts.Concat( PlayerStartClasses ).ToHashSet( StringComparer.OrdinalIgnoreCase );
 		MountDecals( context, current );
 		MountSoundscapes( context, current );
 		MountSoundEvents( context, current );

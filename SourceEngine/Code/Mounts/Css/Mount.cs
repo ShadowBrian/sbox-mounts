@@ -12,6 +12,7 @@ public sealed class Mount : SourceGameMount
 	internal override string TriggerTag( string className ) => className == "func_bomb_target" ? C4.SiteTag : null;
 	internal override IEnumerable<string> PlayerStartClasses => ["info_player_logo"];
 	public override string Ident => "css";
+	internal override float ViewModelFov => 74;
 
 	internal override string WeaponHoldName( string name, SourceModelWeaponData script ) => script?.PlayerAnimationExtension?.ToLowerInvariant();
 
@@ -85,16 +86,17 @@ public sealed class Mount : SourceGameMount
 
 	internal IEnumerable<ContentSource> FindContent( BaseFileSystem standalone, BaseFileSystem garrysMod )
 	{
-		var sources = new List<ContentSource>();
+		IEnumerable<ContentSource> sources;
 		if ( standalone is not null )
-			sources.AddRange( ScanContent( standalone ) );
-		else if ( garrysMod is not null )
-			sources.AddRange( GarrysModArchives( garrysMod ) );
-		if ( sources.Count == 0 )
-			return null;
+			sources = ScanContent( standalone );
+		else
+		{
+			sources = garrysMod is null ? [] : GarrysModArchives( garrysMod );
+			if ( !sources.Any() ) return null;
+		}
 
 		if ( GarrysMod.Mount.Archive( garrysMod, IsGarrysModCounterStrikeFile ) is { } archive )
-			sources.Add( archive );
+			sources = sources.Append( archive );
 		return sources;
 	}
 

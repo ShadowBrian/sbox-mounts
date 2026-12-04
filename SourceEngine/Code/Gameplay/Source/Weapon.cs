@@ -17,12 +17,20 @@ public abstract class Weapon : BaseCombatWeapon
 
 	WeaponSetup _setup;
 	protected SourceGameMount ContentMount => Sandbox.Mounting.Directory.Get( MountContent.OfWeapon( this ) ) as SourceGameMount;
+	internal void PlayBodyAttack( float variant )
+	{
+		Holder?.Renderer?.Animation.Parameters.TrySet( "holdtype_attack", variant );
+		PostWeaponEvent( WeaponEvents.Attack );
+	}
+
 	internal void DelayPrimaryFire( float delay )
 	{
 		if ( NextPrimaryFire < delay ) SetNextPrimaryFire( delay );
 	}
 
 	internal WeaponSetup Setup => _setup ??= new();
+
+	internal void ResetWeaponSetup() => _setup = null;
 
 	/// <summary>What a mounted weapon's attack2 does. One data-driven choice instead of a flag per behaviour.</summary>
 	public enum SecondaryFires
@@ -87,7 +95,8 @@ public abstract class Weapon : BaseCombatWeapon
 		if ( !slots.IsConnected( "hold_pose" ) )
 		{
 			slots.Connect( "hold_pose", HoldGraph );
-			body.Animation.Parameters.TrySet( "hold_pose_pitch_weight", 0f );
+			// A hold that reads pitch applies it itself. Other holds use the human graph's pitch layer.
+			body.Animation.Parameters.TrySet( "hold_pose_pitch_weight", HoldGraph.Parameters.Any( p => p.Name == "aim_body_pitch" ) ? 0f : 1f );
 			_holdBody = body;
 		}
 		// The external hold supplies the weapon stance. A second stance rotates the pelvis beneath it.
@@ -106,7 +115,7 @@ public abstract class Weapon : BaseCombatWeapon
 		base.OnDisabled();
 	}
 
-	void ReleaseHold()
+	protected void ReleaseHold()
 	{
 		if ( _holdBody.IsValid() && _holdBody.Animation.ExternalGraphs.IsConnected( "hold_pose" ) )
 		{
@@ -165,6 +174,7 @@ public abstract class Weapon : BaseCombatWeapon
 	[Property] public string MuzzleFlashParticle { get; set; }
 	internal virtual void OnViewModelSequenceEvent( ViewModel model, SourceModelSequenceData.Event animationEvent ) { }
 	internal virtual string SelectReloadClip() => null;
+	internal virtual string ViewMuzzleAttachment => null;
 	internal virtual string WorldMuzzleAttachment => null;
 	internal virtual bool UseDefaultMuzzleFlash => true;
 	internal virtual bool UsesDeployedClips => false;
@@ -342,8 +352,6 @@ public abstract class Weapon : BaseCombatWeapon
 		ShowStandalone();
 	}
 
-	TimeSince _sinceIconAttempt = 10;
-
 	protected override void OnUpdate()
 	{
 		base.OnUpdate();
@@ -353,17 +361,13 @@ public abstract class Weapon : BaseCombatWeapon
 		// The initial inventory snapshot can equip the proxy before its holder has a renderer.
 		if ( IsProxy && !WorldModel.IsValid() && IsActive && WorldModelPrefab.IsValid() && HolderRenderer.IsValid() )
 			CreateWorldModel();
-
-		// The HUD icon comes from the mounted weapon script, which may not be readable until its game has mounted
-		if ( DisplayIcon is null && _sinceIconAttempt > 1 )
-		{
-			_sinceIconAttempt = 0;
-			Setup.Icon( this );
-		}
 	}
+
+	internal event Action<ShotEffect> ShotFired;
 
 	protected override void OnShootEffects( ShotEffect shot )
 	{
+		if ( !shot.NoEvents ) ShotFired?.Invoke( shot );
 		// A mounted sound event can be replaced while this weapon is equipped.
 		if ( !shot.NoEvents && AttackSound is { IsValid: false, ResourcePath: { Length: > 0 } path } )
 			AttackSound = GameResource.Load<SoundEvent>( path );

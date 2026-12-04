@@ -31,6 +31,7 @@ public class BulletWeapon : Weapon
 
 	/// <summary>Draw a tracer every N eligible bullets. Zero disables tracers.</summary>
 	[Property, Feature( "Shooting" )] public int TracerFrequency { get; set; } = 2;
+	internal virtual bool PerPelletTracers => Secondary == SecondaryFires.DoubleShot;
 	static uint _tracerShots;
 	bool _remoteVolleyTracer;
 
@@ -82,6 +83,7 @@ public class BulletWeapon : Weapon
 	public sealed record BurstSettings( int Rounds, float Interval, float Cycle );
 	[Property] public BurstSettings Burst { get; set; }
 	[Sync] public bool BurstMode { get; set; }
+	internal virtual bool UsesBurstFire => BurstMode;
 	[Sync, Change( nameof( OnSilencedChanged ) )] public bool Silenced { get; set; }
 	TimeUntil _silencerReady;
 	/// <summary>True while firing the second and later rounds of a burst.</summary>
@@ -112,11 +114,11 @@ public class BulletWeapon : Weapon
 	bool _pumpOnDeploy;
 	TimeUntil _alternateAt;
 	GameObject _alternateAttacker;
-	int _zoomLevel;
+	[Sync] int ZoomLevel { get; set; }
 	int _burstRemaining;
 	TimeUntil _burstAt;
 	GameObject _burstAttacker;
-	protected bool IsZoomed => _zoomLevel > 0;
+	protected bool IsZoomed => ZoomLevel > 0;
 
 	bool Launches => Secondary == SecondaryFires.Default && AlternateProjectile is not null;
 	bool BlocksUnusedSecondaryUnderwater => !FiresUnderwater && Secondary == SecondaryFires.Default && AlternateProjectile is null;
@@ -133,6 +135,8 @@ public class BulletWeapon : Weapon
 		if ( Secondary == SecondaryFires.DoubleShot && WantsSecondaryAttack() && (!IsReloading || HasSecondaryAmmo()) ) return false;
 		return _queuedPrimary || base.WantsPrimaryAttack();
 	}
+	protected virtual bool AutoReloadWithHeldTrigger => false;
+
 	protected override bool WantsReload()
 	{
 		if ( !UsesPrimaryClip ) return base.WantsReload();
@@ -142,7 +146,8 @@ public class BulletWeapon : Weapon
 			if ( IncrementalReloading && WantsSecondaryAttack() && CanSecondaryAttack() ) return false;
 			return !(WantsPrimaryAttack() && CanPrimaryAttack());
 		}
-		return !IncrementalReloading && AutoReload && Clip1 == 0 && NextSecondaryFire <= 0 && !Input.Down( "attack1" ) && !Input.Down( "attack2" );
+		return !IncrementalReloading && AutoReload && Clip1 == 0 && NextSecondaryFire <= 0
+			&& (AutoReloadWithHeldTrigger || !Input.Down( "attack1" )) && !Input.Down( "attack2" );
 	}
 	protected override bool WantsSecondaryAttack() => _queuedSecondary || (!Launches && base.WantsSecondaryAttack());
 
@@ -431,12 +436,17 @@ public class BulletWeapon : Weapon
 		Vector2.One * (2 * MathF.Asin( Math.Clamp( cone, 0, 1 ) ).RadianToDegree());
 
 	protected virtual int PrimaryAmmoPerShot => 1;
+	internal float LastRoundDelay { get; set; }
 
 	void FireBullets()
 	{
+		var lastRound = LastRoundDelay > 0 && HasOwner && Clip1 == PrimaryAmmoPerShot;
 		if ( IsHeld && !TakePrimaryAmmo( PrimaryAmmoPerShot ) ) return;
-		ShootEffects( FireVolley( Ballistics.Pellets ) );
+		if ( lastRound ) SetNextPrimaryFire( LastRoundDelay );
+		PresentPrimaryVolley( FireVolley( Ballistics.Pellets ) );
 	}
+
+	protected virtual void PresentPrimaryVolley( ShotEffect[] volley ) => ShootEffects( volley );
 
 	void FirePrimaryRound()
 	{
@@ -455,12 +465,14 @@ public class BulletWeapon : Weapon
 			}
 		}
 		else DoRecoil();
-		if ( !BurstMode || NpcControlled || Burst is not { Rounds: > 1 } burst ) return;
+		if ( !UsesBurstFire || NpcControlled || Burst is not { Rounds: > 1 } burst ) return;
 		_burstRemaining = burst.Rounds - 1;
 		_burstAttacker = Attacker;
 		_burstAt = burst.Interval;
-		SetNextFire( burst.Cycle );
+		SetBurstCooldown( burst );
 	}
+
+	protected virtual void SetBurstCooldown( BurstSettings burst ) => SetNextFire( burst.Cycle );
 
 	void UpdateBurst()
 	{
@@ -531,14 +543,14 @@ public class BulletWeapon : Weapon
 	protected override void ModifyCamera( CameraComponent camera, ref CameraView view )
 	{
 		base.ModifyCamera( camera, ref view );
-		if ( _zoomLevel <= 0 ) return;
+		if ( ZoomLevel <= 0 ) return;
 		if ( ZoomLevels is not { Count: > 0 } levels )
 		{
 			view.FieldOfView = Zoom.FieldOfView;
 			return;
 		}
 		// Counter-Strike's zoom FOVs are relative to its default of 90: keep that magnification from the player's own FOV.
-		view.FieldOfView = ZoomedFov( view.FieldOfView, levels[_zoomLevel - 1] );
+		view.FieldOfView = ZoomedFov( view.FieldOfView, levels[ZoomLevel - 1] );
 	}
 
 	protected static float ZoomedFov( float fov, float sourceFov ) =>
@@ -547,7 +559,7 @@ public class BulletWeapon : Weapon
 	public override void DrawCrosshair( Painter painter, Vector2 center ) =>
 		Crosshair.Draw( painter, center, CanPrimaryAttack(), SpreadBloom );
 
-	protected virtual void SetZoom( int level ) => _zoomLevel = level;
+	protected virtual void SetZoom( int level ) => ZoomLevel = level;
 
 	public override bool HasSecondaryAmmo() => Secondary switch
 	{
@@ -569,7 +581,7 @@ public class BulletWeapon : Weapon
 		{
 			SetNextSecondaryFire( SecondaryDelay );
 			var steps = ZoomLevels is { Count: > 0 } ? ZoomLevels.Count : 1;
-			SetZoom( (_zoomLevel + 1) % (steps + 1) );
+			SetZoom( (ZoomLevel + 1) % (steps + 1) );
 			if ( Sounds.WeaponSound( this, "special3" ) is { } zoomSound ) GameObject.PlaySound( zoomSound );
 			return;
 		}
@@ -662,9 +674,28 @@ public class BulletWeapon : Weapon
 	protected virtual SceneTraceResult[] TraceVolley( int count, Vector2 spread ) =>
 		ShootBullets( count, spread, Ballistics.Range, Ballistics.Radius, Ballistics.Damage, Ballistics.Force );
 
-	protected virtual Vector2 PrepareVolley()
+	protected SceneTraceResult[] TraceVolley( int count, Vector2 spread, float damage, float modifier )
 	{
-		var spread = CurrentSpread;
+		if ( modifier == 1 )
+			return ShootBullets( count, spread, Ballistics.Range, Ballistics.Radius, damage, Ballistics.Force );
+
+		var hits = new SceneTraceResult[count];
+		var aim = AimRay;
+		for ( var i = 0; i < count; i++ )
+		{
+			var ray = aim with { Forward = aim.Forward.WithAimCone( spread.x, spread.y ) };
+			var hit = BulletTrace( ray, Ballistics.Range, Ballistics.Radius ).Run();
+			hits[i] = hit;
+			if ( hit.Hit )
+				ShootBullet( hit, damage * MathF.Pow( modifier, hit.Distance / 500 ), Ballistics.Force );
+		}
+		return hits;
+	}
+
+	protected virtual Vector2 PrepareVolley() => SpreadConeForVolley( CurrentSpread );
+
+	protected virtual Vector2 SpreadConeForVolley( Vector2 spread )
+	{
 		return new( MathF.Sin( (spread.x * 0.5f).DegreeToRadian() ), MathF.Sin( (spread.y * 0.5f).DegreeToRadian() ) );
 	}
 
@@ -811,7 +842,7 @@ public class BulletWeapon : Weapon
 	void DrawPelletTracer( in ShotEffect shot, int pelletCount, bool first )
 	{
 		if ( Application.IsDedicatedServer || TracerFrequency <= 0 || (!shot.Hit && shot.HitPosition == default) ) return;
-		if ( Secondary != SecondaryFires.DoubleShot )
+		if ( !PerPelletTracers )
 		{
 			if ( !first ) return;
 			pelletCount = 1;

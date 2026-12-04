@@ -568,10 +568,10 @@ internal sealed partial class MdlFile
 				if ( !metadata.Movement.IsNearlyZero() )
 					(metadata.MovementPath, metadata.MovementYaw) = MovementPath( source, index, frameCount, metadata.Movement );
 				var ramp = delta ? null : PoseBlend( source, index );
-				if ( !delta )
-					metadata.IkTargets = IkTargets( source, index, ramp );
-				else if ( IsBlendGrid( source, index ) )
+				if ( delta && IsBlendGrid( source, index ) )
 					metadata.IkTargets = LayerLocks( source, index );
+				else if ( !delta || (sequence.NumIkRules > 0 && metadata.Activity?.StartsWith( "ACT_VM_" ) == true) )
+					metadata.IkTargets = IkTargets( source, index, ramp );
 				var mask = BoneMask( source, index, metadata.IkTargets );
 				masked = mask >= 0;
 				metadata.BoneMask = masked ? $"weights/{mask}" : null;
@@ -618,10 +618,15 @@ internal sealed partial class MdlFile
 					names.Add( rest );
 					result.Add( new( rest, rate, false, 1, () => Bake( source, index, 1, null, NoParameters, solveIk: false ), null ) );
 				}
+				// Viewmodel action layers are also played as standalone clips on replacement hands.
+				// Fill unweighted bones from the idle before converting either skeleton's pose.
+				var actionBase = masked && metadata.Activity?.StartsWith( "ACT_VM_" ) == true
+					&& metadata.Activity.EndsWith( "_LAYER" ) && sequenceSlots.TryGetValue( "idle", out var idleSlot )
+					? new[] { sequences[idleSlot] } : null;
 				names.Add( name );
-				result.Add( new( name, rate, looping, frameCount, () => Bake( source, index, frameCount, null, NoParameters, masked ), metadata, Delta: delta ) );
+				result.Add( new( name, rate, looping, frameCount, () => Bake( source, index, frameCount, null, NoParameters, masked, underlying: actionBase ), metadata, Delta: delta ) );
 				if ( liveLayers.Count > 0 )
-					AddUnlayeredClip( name, rate, looping, frameCount, () => Bake( source, index, frameCount, null, NoParameters, masked, omit: liveLayers ) );
+					AddUnlayeredClip( name, rate, looping, frameCount, () => Bake( source, index, frameCount, null, NoParameters, masked, omit: liveLayers, underlying: actionBase ) );
 			}
 			catch ( Exception e ) when ( IsDataError( e ) )
 			{
@@ -737,21 +742,23 @@ internal sealed partial class MdlFile
 			var delta = (sequence.Flags & SequenceDelta) != 0;
 			// A delta grid has to be post-multiplied to be an additive clip; a grid of absolute poses always can be.
 			if ( (sequence.Flags & SequenceAutoplay) == 0 || (delta && (sequence.Flags & SequencePost) == 0)
-				|| sequence.GroupSize < 2 || sequence.GroupSize2 != 1 || sequence.NumAutoLayers != 0 )
+				|| sequence.GroupSize < 2 || sequence.NumAutoLayers != 0 )
 				return;
+			ValidateGrid( sequence );
 			var axis = Axis( source, index, 0 );
-			if ( axis is null )
+			var second = Axis( source, index, 1 );
+			if ( axis is null || sequence.GroupSize2 > 1 && second is null )
 				return;
-			for ( var i = 0; i < sequence.GroupSize; i++ )
+			for ( var i = 0; i < sequence.NumBlends; i++ )
 			{
-				var animation = source.Mdl.ReadAnimationDescriptor( source.Data, source.Animation( index, i, 0 ) );
+				var animation = source.Mdl.ReadAnimationDescriptor( source.Data, source.Animation( index, i % sequence.GroupSize, i / sequence.GroupSize ) );
 				if ( animation.NumFrames != 1 || ((animation.Flags & AnimationDelta) != 0) != delta )
 					return;
 			}
-			var clips = Enumerable.Range( 0, sequence.GroupSize ).Select( i => $"__pose/{label}/{i}" ).ToArray();
+			var clips = Enumerable.Range( 0, sequence.NumBlends ).Select( i => $"__pose/{label}/{i}" ).ToArray();
 			if ( clips.Any( names.Contains ) )
 				return;
-			var layer = new SourceModelPoseLayerData { Name = label, Parameter = axis.Parameter, Positions = axis.Positions, Clips = clips };
+			var layer = new SourceModelPoseLayerData { Name = label, Parameter = axis.Parameter, Positions = axis.Positions, SecondAxis = second, Clips = clips };
 			for ( var i = 0; i < clips.Length; i++ )
 			{
 				var cell = i;
@@ -768,7 +775,8 @@ internal sealed partial class MdlFile
 			var neutral = buffers.Layer( 0 );
 			var sample = buffers.Layer( 1 );
 			CalcPose( neutral, buffers, source, index, 0, null, NoParameters );
-			CalcPose( sample, buffers, source, index, 0, (cell, 0), NoParameters );
+			var width = source.Sequences[index].GroupSize;
+			CalcPose( sample, buffers, source, index, 0, (cell % width, cell / width), NoParameters );
 			var frame = new Transform[bind.Length];
 			for ( var bone = 0; bone < frame.Length; bone++ )
 			{

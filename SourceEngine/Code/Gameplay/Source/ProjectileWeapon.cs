@@ -32,6 +32,7 @@ public partial class ProjectileWeapon : Weapon
 	internal float? BoltChargeDelay { get; set; }
 	TimeUntil? _boltChargeAt;
 	internal float? NpcDamage { get; set; }
+	protected bool ThrowInProgress => _primed || _releasePending || _redrawPending;
 	bool _primed;
 	bool _releasePending;
 	GameObject _releaseAttacker;
@@ -303,6 +304,10 @@ public partial class ProjectileWeapon : Weapon
 
 	protected virtual float ThrowWindup( float duration ) => duration;
 
+	protected virtual bool UsesThrowEffects => Kind is Projectile.Kinds.Grenade or Projectile.Kinds.Bugbait;
+
+	protected virtual void PlayThrowAnimation( string clip, bool released ) => (WeaponModel as ViewModel)?.OnThrow( clip );
+
 	void PrimeThrow( bool low )
 	{
 		if ( Kind == Projectile.Kinds.Grenade && BlockSubmergedShot( blockBothTriggers: low, playEmptySound: !low ) ) return;
@@ -315,7 +320,7 @@ public partial class ProjectileWeapon : Weapon
 		}
 		_throwStyle = low ? ThrowStyle.Lob : ThrowStyle.Overhand;
 		_releaseAttacker = Attacker;
-		if ( Kind is Projectile.Kinds.Grenade or Projectile.Kinds.Bugbait ) ThrowEffects( low ? ThrowClips.LowWindup : ThrowClips.ThrowWindup );
+		if ( UsesThrowEffects ) ThrowEffects( low ? ThrowClips.LowWindup : ThrowClips.ThrowWindup );
 		else ShootEffects();
 		if ( (low ? ThrowClips.LowWindupDuration : ThrowClips.WindupDuration) is { } windup )
 		{
@@ -396,8 +401,8 @@ public partial class ProjectileWeapon : Weapon
 	[Rpc.Broadcast( NetFlags.OwnerOnly )]
 	void ThrowEffects( string clip, bool released = false )
 	{
-		(WeaponModel as ViewModel)?.OnThrow( clip );
-		if ( !released || Kind is not (Projectile.Kinds.Grenade or Projectile.Kinds.Bugbait) ) return;
+		PlayThrowAnimation( clip, released );
+		if ( !released || !UsesThrowEffects ) return;
 
 		if ( WeaponModel is WeaponWorldModel world ) world.OnAttack();
 		PostWeaponEvent( WeaponEvents.Attack );
@@ -459,7 +464,7 @@ public partial class ProjectileWeapon : Weapon
 		}
 		else
 		{
-			var projectile = Projectile.Launch( this, attacker, Kind, origin, velocity, damage, radius, ProjectileModel );
+			var projectile = SpawnProjectile( attacker, origin, velocity, damage, radius );
 			if ( projectile is Bgt.Rocket guided && this is Bgt.RocketLauncher launcher && launcher.CanTrack( target, new Ray( eye, forward ) ) )
 				guided.Target = target;
 			else if ( projectile is Hl2.Rocket rocket )
@@ -477,6 +482,9 @@ public partial class ProjectileWeapon : Weapon
 			if ( Active ) _ = RetireFrag( Inventory );
 		}
 	}
+
+	protected virtual Projectile SpawnProjectile( GameObject attacker, Vector3 origin, Vector3 velocity, float damage, float radius ) =>
+		Projectile.Launch( this, attacker, Kind, origin, velocity, damage, radius, ProjectileModel );
 
 	bool HasClearLaunch( Vector3 eye, Vector3 forward ) => !Scene.Trace.Ray( eye, eye + forward * 128 )
 		.IgnoreGameObjectHierarchy( AimIgnoreRoot ).WithoutTags( "projectile", "trigger" ).UseHitboxes().Run().Hit;

@@ -6,14 +6,14 @@ namespace Source1;
 [Title( "Source View Model" )]
 [Category( "Source 1" )]
 [Alias( "Source1.SourceViewModel", "SourceViewModel" )]
-public sealed class ViewModel : BaseWeaponModel
+public class ViewModel : BaseWeaponModel
 {
 	/// <summary>The console variable a game sets to draw its own arms, see <see cref="Hands"/>.</summary>
 	public const string HandsVariable = "source1_viewmodel_hands";
 
 	/// <summary>
 	/// A first-person arms model to draw in place of the gloves Source viewmodels are authored with, such as
-	/// models/first_person/v_first_person_arms_human.vmdl, or nothing to keep the gloves. It needs the skeleton of the
+	/// weapons/shared/first_person/v_first_person_arms_human.vmdl, or nothing to keep the gloves. It needs the skeleton of the
 	/// citizen first-person arms, which the hands are fitted to. Anyone can set it, so it's only used through <see cref="HandsModel"/>.
 	/// </summary>
 	[ConVar( HandsVariable, Help = "First-person arms model (a .vmdl path) drawn in place of the gloves of mounted Source viewmodels; empty keeps the gloves." )]
@@ -32,6 +32,8 @@ public sealed class ViewModel : BaseWeaponModel
 	[Property] public float DrawPlaybackRate { get; set; } = 1;
 	[Property] public string Fire { get; set; } = "fire01";
 	[Property] public string AdditionalActivityPrefix { get; set; }
+	/// <summary>Weapon family appended to viewmodel activities, such as _SMG in Left 4 Dead.</summary>
+	[Property] public string ActivitySuffix { get; set; }
 	[Property] public string LastShot { get; set; }
 	[Property] public int[] RecoilStages { get; set; } = [1, 2, 3];
 	[Property] public bool ResetRecoilOnRelease { get; set; }
@@ -88,12 +90,15 @@ public sealed class ViewModel : BaseWeaponModel
 	string IdleClip => (_weapon as Weapon)?.SelectIdleClip() ?? BeltClip( _clips.BeltIdle ) ?? _weapon switch
 	{
 		Hl2.GravityWeapon gravity when gravity.HeldObject.IsValid() => _clips.Reload ?? _clips.Idle,
+		{ UsesPrimaryClip: true, Clip1: 1 } when _clips.SingleRoundIdle is { } one => one,
 		Weapon { UseEmptyIdle: true } or { UsesPrimaryClip: true, Clip1: 0 } => _clips.EmptyIdle ?? _clips.Idle,
 		_ => _clips.Idle
 	};
 	string DrawClip => (_weapon as Weapon)?.SelectDrawClip()
 		?? (_clips.EmptyDraw is { } draw && _weapon is (Weapon { UseEmptyIdle: true } or { UsesPrimaryClip: true, Clip1: 0 }) ? draw : _clips.Draw);
 	bool _reloading;
+	bool _reloadFromEmptyTube;
+	(string Start, string Insert, string End) ReloadStages => _reloadFromEmptyTube ? _clips.EmptyTube : (_clips.Reload, _clips.ReloadInsert, _clips.ReloadEnd);
 	bool _pumpAfterShot;
 	Model _configuredModel;
 	string _configuredHands;
@@ -118,6 +123,7 @@ public sealed class ViewModel : BaseWeaponModel
 	readonly Dictionary<GameObject, GameObject> _effectAnchors = new();
 	internal event Action<CameraView, float> LensApplied;
 	readonly List<(GameObject Anchor, string Type, float Scale, string Particle)> _muzzleFlashes = new();
+	readonly List<(string Particle, string Attachment, Vector3? End)> _worldParticles = new();
 	bool _scopeHidden;
 	string _swingClip;
 	internal bool IsSwinging => _swingClip is not null && Current == _swingClip;
@@ -127,13 +133,30 @@ public sealed class ViewModel : BaseWeaponModel
 	string _mount;
 	SourceGameMount _sourceMount;
 
+	internal virtual bool UsesAdditiveActions => false;
+	protected virtual string ActionLayerActivity( string activity ) => null;
+
+	internal SourceModelSequenceData[] ActionVariants( ModelSequences lookup, ModelClips clips, string name )
+	{
+		if ( lookup.Get( name )?.Activity is not { } activity || ActionLayerActivity( activity ) is not { } layer ) return [];
+		return lookup.WithActivity( layer ).Where( sequence => clips.ContainsKey( sequence.Name ) ).ToArray();
+	}
+	protected virtual IEnumerable<(string Name, bool Loop)> InteractionClips( ModelSequences sequences ) => [];
+	protected virtual string IdleInteraction( string current, bool idle, float elapsed ) => null;
+	protected virtual bool UsesIdleGrid( SourceModelSequenceData idle ) => false;
+
 	void ConfigureSequences()
 	{
 		var model = Renderer.Model;
 		if ( _configuredModel == model ) return;
-		foreach ( var anchor in _effectAnchors.Values ) anchor.Destroy();
-		_effectAnchors.Clear();
-		_muzzleFlashes.Clear();
+		// Held effects can attach before the first animation update. Discard them only when replacing a model.
+		if ( _configuredModel is not null )
+		{
+			foreach ( var anchor in _effectAnchors.Values ) anchor.Destroy();
+			_effectAnchors.Clear();
+			_muzzleFlashes.Clear();
+			_worldParticles.Clear();
+		}
 		_configuredModel = model;
 		if ( WeaponBodyGroup is { } group ) Renderer.SetBodyGroup( "weapons", group );
 		_weapon = GetComponentInParent<BaseCombatWeapon>();
@@ -144,10 +167,11 @@ public sealed class ViewModel : BaseWeaponModel
 		TracerEffect = null;
 		_mount = MountContent.Of( model );
 		_sourceMount = Sandbox.Mounting.Directory.Get( _mount ) as SourceGameMount;
-		var sequences = ModelSequences.Of( model ).All;
+		var lookup = ModelSequences.Of( model );
+		var sequences = lookup.All;
 		var clips = model.AnimationClips();
 		SourceModelSequenceData[] Activities( string activity ) =>
-			sequences.Where( s => !s.Delta && s.Activity == activity && clips.ContainsKey( s.Name ) ).ToArray();
+			lookup.WithActivity( activity ).Where( s => !s.Delta && clips.ContainsKey( s.Name ) ).ToArray();
 		_hitSwings = _weapon is MeleeWeapon ? Activities( "ACT_VM_HITCENTER" ) : [];
 		_missSwings = _weapon is MeleeWeapon ? Activities( "ACT_VM_MISSCENTER" ) : [];
 		_flashType = WeaponEffects.FlashType( sequences );
@@ -161,7 +185,6 @@ public sealed class ViewModel : BaseWeaponModel
 		_silencedClips = _plainClips.AttachSilencer is null ? null : WeaponClips.Resolve( model, this, "_SILENCED" );
 		_silencedAttacks = _silencedClips is null ? [] : Activities( "ACT_VM_PRIMARYATTACK_SILENCED" );
 		_clips = _plainClips;
-		var lookup = ModelSequences.Of( model );
 		var suffix = (_weapon as Weapon)?.DeployedActivitySuffix ?? "_DEPLOYED";
 		_deployedFire = lookup.FindActivity( "ACT_VM_PRIMARYATTACK" + suffix );
 		_deployClip = lookup.FindActivity( (_weapon as Weapon)?.DeployActivity ?? "ACT_VM_DEPLOY" );
@@ -170,7 +193,7 @@ public sealed class ViewModel : BaseWeaponModel
 		SelectClips();
 		if ( _pending == Draw ) _pending = DrawClip;
 		IsIncremental = _clips.Incremental;
-		_choices = [.. Choices( _plainClips ), .. _silencedClips is null ? [] : Choices( _silencedClips ),
+		_choices = [.. InteractionClips( lookup ), .. Choices( _plainClips ), .. _silencedClips is null ? [] : Choices( _silencedClips ),
 			.. _deployedClips is null ? [] : Choices( _deployedClips ), (_deployClip, false), (_undeployClip, false), (_deployedFire, false),
 			.. _hitSwings.Concat( _missSwings ).Concat( _primaryAttacks ).Concat( _burstAttacks ).Concat( _silencedAttacks ).Select( s => (s.Name, false) )];
 		if ( AdditionalActivityPrefix is { Length: > 0 } prefix )
@@ -186,7 +209,9 @@ public sealed class ViewModel : BaseWeaponModel
 		_crouched.Clear();
 		_crouchedBase.Clear();
 		foreach ( var (name, _) in _choices )
-			if ( lookup.Get( name ) is { Activity.Length: > 0 } sequence && lookup.FindActivity( sequence.Activity, Crouch, sequence.Delta ) is { } variant && variant != name )
+			if ( lookup.Get( name ) is { Activity.Length: > 0 } sequence
+				&& lookup.FindActivity( sequence.Activity, Crouch, sequence.Delta ) is { } variant && variant != name
+				&& lookup.Get( variant ).ActivityModifiers.Contains( "crouch", StringComparer.OrdinalIgnoreCase ) )
 			{
 				_crouched[name] = variant;
 				_crouchedBase.TryAdd( variant, name );
@@ -197,15 +222,22 @@ public sealed class ViewModel : BaseWeaponModel
 		_animation?.Dispose();
 		var deltaBase = lookup.FindActivity( "ACT_VM_ADS_IN" );
 		// Titanfall's viewmodels blend their idles and shots by ads_blend and their draws and reloads' run_layer by velocity.
-		_animation = new() { DeltaBase = deltaBase, DeltaBaseCrouch = lookup.FindActivity( "ACT_VM_ADS_IN", Crouch ), UseBlendGrids = deltaBase is not null, UseDeltaGrids = deltaBase is not null };
+		_animation = new() { DeltaBase = deltaBase, DeltaBaseCrouch = lookup.FindActivity( "ACT_VM_ADS_IN", Crouch ), UseBlendGrids = deltaBase is not null || UsesIdleGrid( lookup.Get( _clips.Idle ) ), UseDeltaGrids = deltaBase is not null };
+		foreach ( var (name, _) in _choices )
+			if ( lookup.Get( name ) is { Delta: true } shot && (UsesAdditiveActions && name != _clips.Idle || name == _clips.LastShot || name == _clips.LastShotLeft || name == _clips.SingleRoundIdle) )
+				_animation.ActionLayers[name] = [shot];
+			else if ( ActionVariants( lookup, clips, name ) is { Length: > 0 } variants )
+				_animation.ActionLayers[name] = variants;
+		_animation.ActionBase = _clips.Idle;
 		_animation.EventFired += OnSequenceEvent;
 		Renderer.RenderOptions.Overlay = true;
 		UpdateHands();
 	}
 
 	static (string Name, bool Loop)[] Choices( WeaponClips clips ) => [(clips.Idle, true), (clips.EmptyIdle, true), (clips.Draw, false), (clips.EmptyDraw, false), (clips.Fire, false),
-		(clips.SecondaryFire, false), (clips.DryFire, false), (clips.LastShot, false), (clips.LastShotLeft, false), (clips.Reload, false), (clips.EmptyReload, false), (clips.ReloadInsert, false),
+		(clips.SecondaryFire, false), (clips.DryFire, false), (clips.LastShot, false), (clips.LastShotLeft, false), (clips.SingleRoundIdle, true), (clips.Reload, false), (clips.EmptyReload, false), (clips.ReloadInsert, false),
 		(clips.ReloadEnd, false), (clips.Pump, false), (clips.Bolt, false), (clips.ThrowWindup, false), (clips.LowWindup, false), (clips.Lob.Clip, false), (clips.SecondaryWindup, false),
+		(clips.EmptyTube.Start, false), (clips.EmptyTube.Insert, false), (clips.EmptyTube.End, false), (clips.EmptyTubeReady, false),
 		(clips.AttachSilencer, false), (clips.DetachSilencer, false), .. clips.BeltIdle.Select( name => (name, true) ), .. clips.BeltFire.Select( name => (name, false) ), .. clips.Recoil.Select( name => (name, false) )];
 
 	/// <summary>Silenced weapons play their *_SILENCED clips.</summary>
@@ -229,9 +261,9 @@ public sealed class ViewModel : BaseWeaponModel
 		(_weapon as Weapon)?.OnViewModelSequenceEvent( this, e );
 		if ( e.Name == "AE_MUZZLEFLASH" )
 		{
-			// Options are "<weapon type> <attachment name>".
+			// The event takes a weapon type and attachment name, or a one-based muzzle index.
 			var attachment = e.Options?.Split( ' ', StringSplitOptions.RemoveEmptyEntries ).ElementAtOrDefault( 1 );
-			MuzzleFlash( attachment is null ? null : Renderer.GetAttachmentObject( attachment ), WeaponEffects.FlashType( e.Options ) );
+			MuzzleFlash( attachment is null ? EventAttachment( e.Options ) : Renderer.GetAttachmentObject( attachment ), WeaponEffects.FlashType( e.Options ) );
 		}
 		// CL_EVENT_MUZZLEFLASH0-3 imply attachments 1-4. Counter-Strike's option numbers its attachment instead.
 		else if ( AnimEvents.IsMuzzleFlash( e.Id ) )
@@ -315,6 +347,8 @@ public sealed class ViewModel : BaseWeaponModel
 	string Stance( string clip ) => clip is not null && Crouched && _crouched.TryGetValue( clip, out var variant ) ? variant : clip;
 	/// <summary>The playing clip by its standing name, a crouch variant mapped back, so checks against the clip set hold crouched too.</summary>
 	string Current => _animation?.Current is { } clip && _crouchedBase.TryGetValue( clip, out var standing ) ? standing : _animation?.Current;
+	internal bool IsPlayingActivity( string activity ) => _animation is { Finished: false } && Renderer?.Model is { } model
+		&& ModelSequences.Of( model ).Get( Current )?.Activity == activity;
 	bool IsIdle( string clip ) => clip is not null && (clip == IdleClip || clip == Stance( IdleClip ));
 	[Property] public string WeaponClass { get; set; }
 	[Property] public Vector3 PositionOffset { get; set; }
@@ -341,8 +375,31 @@ public sealed class ViewModel : BaseWeaponModel
 		foreach ( var flash in _muzzleFlashes )
 			WeaponEffects.MuzzleFlash( flash.Type, flash.Anchor, true, _mount, flash.Scale, flash.Particle );
 		_muzzleFlashes.Clear();
+		FlushWorldParticles();
 		LensApplied?.Invoke( view, stretch );
 	}
+
+	internal bool TryFinishShotEffects()
+	{
+		if ( _animation?.HasPendingEvent( "AE_CL_CREATE_PARTICLE_BRASS" ) == true ) return false;
+		FlushWorldParticles();
+		return true;
+	}
+
+	void FlushWorldParticles()
+	{
+		foreach ( var (particle, attachment, end) in _worldParticles )
+		{
+			var pose = attachment is null ? null : Renderer.GetAttachment( attachment );
+			if ( end.HasValue )
+				MountedEffects.Spawn( particle, new Transform( pose.HasValue ? DrawnPoint( pose.Value.Position ) : GetTracerOrigin().Position ), _mount, end );
+			else if ( pose is { } port )
+				MountedEffects.Spawn( particle, new Transform( DrawnPoint( port.Position ), port.Rotation ), _mount );
+		}
+		_worldParticles.Clear();
+	}
+
+	internal void QueueParticle( string particle, string attachment, Vector3? end = null ) => _worldParticles.Add( (particle, attachment, end) );
 
 	/// <summary>
 	/// The muzzle where the world camera shows it, outside the stretched viewmodel so effects parented to it keep their
@@ -387,6 +444,7 @@ public sealed class ViewModel : BaseWeaponModel
 		// Non-bullet weapons have muzzle flashes only when their sequence authors a particle.
 		if ( !weapon.IsValid() || (weapon is not BulletWeapon && particle is null)
 			|| weapon is BulletWeapon { Silenced: true } || GameObject.Tags.Has( "sniper_scoped" ) ) return;
+		if ( weapon.ViewMuzzleAttachment is { } port ) attachment = Renderer.GetAttachmentObject( port ) ?? attachment;
 		attachment ??= _muzzle;
 		type ??= _flashType ?? weapon.Setup.FlashType;
 		if ( !attachment.IsValid() ) return;
@@ -422,7 +480,7 @@ public sealed class ViewModel : BaseWeaponModel
 			lifetime: 20, bounce: null, casing: false, viewModelLayer: true );
 	}
 
-	void Play( string name, bool redraw = false, bool restart = true, bool blend = false )
+	void Play( string name, bool redraw = false, bool restart = true, bool blend = false, string finishEvent = null, bool continueAction = false )
 	{
 		// The checks go by the clip's standing name; only the clip played is its crouch variant.
 		var played = Stance( name );
@@ -431,20 +489,21 @@ public sealed class ViewModel : BaseWeaponModel
 		if ( !_animation.IsReady || string.IsNullOrEmpty( played ) ) return;
 		var rate = !redraw && !_reloading && (name == _clips.Draw || name == _clips.EmptyDraw) ? DrawPlaybackRate : 1f;
 		var weapon = _weapon;
-		if ( _reloading && weapon.IsValid() && Renderer.Model.AnimationClips().TryGetValue( played, out var clip ) )
+		// The weapon times shell insertion. Its independently authored action layer plays at its own rate.
+		if ( _reloading && weapon.IsValid() && !_animation.ActionLayers.ContainsKey( played ) && Renderer.Model.AnimationClips().TryGetValue( played, out var clip ) )
 		{
 			if ( name == _clips.Reload && weapon is BulletWeapon { AutomaticPump: false } && ReloadPlaybackRate > 0 )
 				rate = ReloadPlaybackRate;
 			else
 			{
-				var duration = name == _clips.Reload && _clips.Incremental ? weapon.ReloadStartTime : weapon.ReloadTime;
+				var duration = name == ReloadStages.Start && _clips.Incremental ? weapon.ReloadStartTime : weapon.ReloadTime;
 				rate = duration > 0 ? clip.Duration / duration : 1;
 			}
 		}
 		if ( name == _sprintClip && SprintCycleTime > 0 && Renderer.Model.AnimationClips().TryGetValue( played, out var sprint ) )
 			rate = sprint.Duration / SprintCycleTime;
-		if ( name == _clips.ReloadEnd && ReloadPlaybackRate > 0 ) rate = ReloadPlaybackRate;
-		_animation.Play( played, rate * ((_weapon as Weapon)?.ThrowClipRate( name ) ?? 1), restart, blend );
+		if ( name == ReloadStages.End && ReloadPlaybackRate > 0 ) rate = ReloadPlaybackRate;
+		_animation.Play( played, rate * ((_weapon as Weapon)?.ThrowClipRate( name ) ?? 1), restart, blend, finishEvent, continueAction );
 		if ( name == _clips.Pump ) Sounds.PlayWeaponSound( weapon, "special1" );
 		_pending = null;
 	}
@@ -466,26 +525,24 @@ public sealed class ViewModel : BaseWeaponModel
 		// Arms set or cleared switch between the handless model and the gloved fallback.
 		if ( GetComponentInChildren<MountedModel>() is { } mounted && Renderer?.Model is { } loaded && loaded.ResourcePath != mounted.ResourcePath )
 			mounted.ChangeModel( mounted.ModelPath );
-		if ( !ReplaceHands || string.IsNullOrWhiteSpace( HandsModel ) )
-		{
-			GetComponent<ViewModelHands>()?.Destroy();
-			return;
-		}
-		// Hide the mounted glove on the model's first visible frame, before the hands have loaded.
-		ViewModelHands.HideOriginalHands( Renderer );
-		GetOrAddComponent<ViewModelHands>().Source = Renderer;
+		if ( ReplaceHands && HandsModel.Length > 0 )
+			GetOrAddComponent<ViewModelHands>().Source = Renderer;
 	}
 
 	// Games with c_hands author the weapon and arms on the same skeleton.
-	void UpdateSeparateHands()
+	void UpdateSeparateHands( string path, bool visible )
 	{
-		var path = WeaponSetup.Of( _weapon )?.Data?.SeparateHandsModel;
-		if ( _separateHands.IsValid() && (_separateHands.ModelPath != path || _separateHands.Renderer.BoneMergeTarget != Renderer) )
+		if ( _separateHands.IsValid() )
 		{
+			if ( !string.IsNullOrEmpty( path ) && _separateHands.Renderer.BoneMergeTarget == Renderer )
+			{
+				if ( _separateHands.ModelPath != path ) _separateHands.ChangeModel( path, keepVisible: true );
+				return;
+			}
 			_separateHands.GameObject.Destroy();
 			_separateHands = null;
 		}
-		if ( string.IsNullOrEmpty( path ) || _separateHands.IsValid() ) return;
+		if ( string.IsNullOrEmpty( path ) ) return;
 
 		var go = new GameObject( Renderer.GameObject, false, "Mounted first-person hands" );
 		go.NetworkMode = NetworkMode.Never;
@@ -493,8 +550,8 @@ public sealed class ViewModel : BaseWeaponModel
 		arms.UseAnimGraph = false;
 		arms.BoneMergeTarget = Renderer;
 		arms.RenderType = ModelRenderer.ShadowRenderType.Off;
-		arms.RenderOptions.Game = Renderer.RenderOptions.Game;
-		arms.RenderOptions.Overlay = Renderer.RenderOptions.Overlay;
+		arms.RenderOptions.Game = visible && Renderer.RenderOptions.Game;
+		arms.RenderOptions.Overlay = visible && Renderer.RenderOptions.Overlay;
 
 		_separateHands = go.AddComponent<MountedModel>();
 		_separateHands.MountName = _mount;
@@ -525,10 +582,24 @@ public sealed class ViewModel : BaseWeaponModel
 		if ( !Renderer.IsValid() || !Renderer.SceneModel.IsValid() ) return;
 		ConfigureSequences();
 		UpdateMirror();
-		UpdateSeparateHands();
+		var data = WeaponSetup.Of( _weapon )?.Data;
 		if ( _configuredHands != (ReplaceHands ? Hands : null) ) UpdateHands();
 		var hands = GetComponent<ViewModelHands>();
-		if ( hands.IsValid() && !hands.Prepare() ) return;
+		var replacing = ReplaceHands && HandsModel.Length > 0;
+		if ( replacing && hands.IsValid() && !hands.Prepare( !string.IsNullOrEmpty( data?.SeparateHandsModel ) ) ) return;
+		var retiring = !replacing && hands.IsValid();
+		UpdateSeparateHands( replacing && hands?.HasReplacement == true ? null : data?.HandsFor( _weapon.Holder?.Renderer?.Model ), !retiring );
+		if ( retiring && (!_separateHands.IsValid() || _separateHands.Renderer.SceneModel.IsValid() && _separateHands.Renderer.Enabled) )
+		{
+			// Keep animating the current pair until the survivor mesh can take its place.
+			hands.Destroy();
+			hands = null;
+			if ( _separateHands.IsValid() )
+			{
+				_separateHands.Renderer.RenderOptions.Game = Renderer.RenderOptions.Game;
+				_separateHands.Renderer.RenderOptions.Overlay = Renderer.RenderOptions.Overlay;
+			}
+		}
 		var ready = _animation.IsReady || _animation.Ensure( Renderer, _choices, Stance( _pending ?? IdleClip ) );
 		_animation.HideWhilePreparing( GameObject );
 		if ( !ready ) return;
@@ -567,6 +638,10 @@ public sealed class ViewModel : BaseWeaponModel
 		// Bugbait redraws at normal speed but schedules idle using its deploy time.
 		else if ( _weapon is ProjectileWeapon { Kind: Projectile.Kinds.Bugbait } bait && Current == _clips.Draw && _animation.Elapsed >= bait.DeployTime )
 			Play( IdleClip );
+		else if ( !_reloading && IdleInteraction( Current, IsIdle( Current ), _animation.Elapsed ) is { } interaction )
+		{
+			if ( Current != interaction ) Play( interaction );
+		}
 		// The empty draw holds its last frame until the original sequence duration elapses.
 		else if ( !_reloading && _animation.Finished && (Current != _clips.EmptyDraw || _animation.Elapsed >= _animation.Duration)
 			&& !IsIdle( Current ) && Current != _sprintClip && Current != _clips.LoweredIdle && Current != _clips.ThrowWindup && Current != _clips.LowWindup )
@@ -701,7 +776,7 @@ public sealed class ViewModel : BaseWeaponModel
 		if ( clip is null ) return;
 		FlashUnlessAuthored( clip );
 		if ( _weapon is BulletWeapon gun && gun.Setup.Data?.ShotBrass is { } brass ) EjectShell( brass, ShellEjectGameObject );
-		Play( clip );
+		Play( clip, finishEvent: "AE_CL_CREATE_PARTICLE_BRASS" );
 	}
 
 	/// <summary>The secondary fire clip with its muzzle flash, and no tracer.</summary>
@@ -745,6 +820,7 @@ public sealed class ViewModel : BaseWeaponModel
 	public void OnSqueeze() => Play( _clips?.SecondaryFire );
 
 	public void OnThrow( string clip ) => Play( clip );
+	internal bool TryInterruptReload( string clip ) => _reloading && _animation?.TryInterruptAction( Stance( clip ) ) == true;
 	internal void PlaySequence( string clip ) => Play( clip, restart: false, blend: true );
 
 	void BeginAttack()
@@ -762,7 +838,7 @@ public sealed class ViewModel : BaseWeaponModel
 			MuzzleFlash( null, null );
 	}
 
-	string PickSequence( SourceModelSequenceData[] sequences ) => ModelSequences.Pick( sequences, Random.Shared, _animation.Current );
+	protected string PickSequence( SourceModelSequenceData[] sequences ) => ModelSequences.Pick( sequences, Random.Shared, _animation.Current );
 
 	string AttackClip()
 	{
@@ -770,7 +846,7 @@ public sealed class ViewModel : BaseWeaponModel
 		var weapon = _weapon;
 		if ( weapon is Weapon mounted && mounted.SelectAttackClip( _clips ) is { } selected ) return selected;
 		if ( BeltClip( _clips.BeltFire ) is { } belt ) return belt;
-		if ( weapon is BulletWeapon { BurstMode: true } burst && _clips.Burst is not null ) return burst.BurstFollowUp ? null : _clips.Burst;
+		if ( weapon is BulletWeapon { UsesBurstFire: true } burst && _clips.Burst is not null ) return burst.BurstFollowUp ? null : _clips.Burst;
 		if ( _deployedClips is null && _deployedFire is not null && weapon is Weapon { UsesDeployedClips: true } ) return _deployedFire;
 		if ( _clips.Alternates ) return _alternateShots++ % 2 == 0 ? _clips.Fire : _clips.SecondaryFire;
 		if ( _clips.LastShot is not null && weapon is (Weapon { UseEmptyAttack: true } or { UsesPrimaryClip: true, Clip1: 0 }) ) return _clips.LastShot;
@@ -791,6 +867,8 @@ public sealed class ViewModel : BaseWeaponModel
 		ResetBurst();
 		_reloadFinish = null;
 		_reloading = true;
+		// Keep the initially selected tube reload through the last shell, after Clip1 has changed.
+		_reloadFromEmptyTube = _weapon is { UsesPrimaryClip: true, Clip1: 0 } && _clips.EmptyTube is ({ }, { }, { });
 		// A queued shell reload uses the pump as its opening animation.
 		if ( _weapon is BulletWeapon { ReloadingDuringPump: true } )
 		{
@@ -799,17 +877,21 @@ public sealed class ViewModel : BaseWeaponModel
 		}
 		_pumpAfterShot = false;
 		var reload = (_weapon as Weapon)?.SelectReloadClip()
-			?? (_weapon is { UsesPrimaryClip: true, Clip1: 0 } ? _clips.EmptyReload ?? _clips.Reload : _clips.Reload);
+			?? (_weapon is { UsesPrimaryClip: true, Clip1: 0 } ? _clips.EmptyReload ?? ReloadStages.Start : ReloadStages.Start);
 		Play( reload );
 		if ( !_clips.Incremental ) PlayReloadSound( reload );
 	}
 
+	// Some shotguns credit each shell at the end of its animation.
+	protected virtual bool InsertEndsWithAmmo => false;
+
 	public override void OnIncrementalReload()
 	{
 		if ( _clips is null ) return;
-		if ( _weapon is BulletWeapon { AutomaticPump: false } manual && (manual.Clip1 >= manual.PrimaryClipSize || manual.Ammo1 == 0) ) return;
-		var insert = _clips.ReloadInsert ?? _clips.Reload;
-		Play( insert );
+		if ( (InsertEndsWithAmmo || _weapon is BulletWeapon { AutomaticPump: false })
+			&& (_weapon.Clip1 >= _weapon.PrimaryClipSize || _weapon.Ammo1 == 0) ) return;
+		var insert = ReloadStages.Insert ?? ReloadStages.Start;
+		Play( insert, continueAction: Current == ReloadStages.Start || Current == ReloadStages.Insert );
 		PlayReloadSound( insert );
 	}
 
@@ -830,21 +912,26 @@ public sealed class ViewModel : BaseWeaponModel
 		}
 		// Ammo replication can finish on the same frame as the last shell insert.
 		// Let that insert complete before lowering the reload hand.
-		if ( _clips.Incremental && Current == _clips.ReloadInsert && !_animation.Finished )
+		if ( _clips.Incremental && !InsertEndsWithAmmo && Current == ReloadStages.Insert && !_animation.Finished )
 		{
-			_reloadFinish = _clips.ReloadEnd ?? IdleClip;
+			_reloadFinish = ReloadStages.End ?? IdleClip;
 			return;
 		}
 		_reloading = false;
-		Play( _clips.ReloadEnd ?? IdleClip );
+		// A magazine can be ready while the action layer is still returning the hand to the grip.
+		if ( !_clips.Incremental && _animation?.Current is { } current && _animation.ActionLayers.ContainsKey( current ) ) return;
+		Play( ReloadStages.End ?? IdleClip );
 	}
 
 	public override void OnReloadCancel()
 	{
-		if ( !_reloading || _weapon is BulletWeapon { ShotQueued: true } ) return;
+		if ( _weapon is BulletWeapon { ShotQueued: true } ) return;
+		var ready = _reloadFromEmptyTube && _weapon.Clip1 > 0 ? _clips.EmptyTubeReady : null;
+		// Reload completion can replicate before cancellation. Replace the closing animation if it just started.
+		if ( !_reloading && (ready is null || Current != ReloadStages.End) ) return;
 		_reloadFinish = null;
 		_reloading = false;
-		Play( _clips.ReloadEnd ?? IdleClip );
+		Play( ready ?? ReloadStages.End ?? IdleClip );
 	}
 
 	protected override void OnDestroy()

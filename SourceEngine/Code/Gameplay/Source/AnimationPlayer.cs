@@ -15,18 +15,21 @@ public sealed class AnimationPlayer : IDisposable
 	SkinnedModelRenderer _renderer;
 	float _headYaw, _headPitch;
 	TimeSince _elapsed;
-	float _rateStarted, _clipOffset;
-	float ClipTime => _clipOffset + ((float)_elapsed - _rateStarted) * _rate;
+	float ClipTime => _slots[_slot].Time;
 	Sandbox.Npcs.BaseNpc _npc;
 	SourceGameMount _npcMount;
 	int _slot;
+	int _interruptSlot = -1;
 	static readonly string[] SlotNames = ["first", "second", "third"];
-	readonly string[] _slotClips = new string[SlotNames.Length];
+	static readonly string[] ClipKeys = ["clip0", "clip1", "clip2"];
+	static readonly string[] RateKeys = ["rate0", "rate1", "rate2"];
+	static readonly string[] IdleWeightNames = ["idleWeight0", "idleWeight1", "idleWeight2"];
+	static readonly string[] ActionCycleNames = ["actionCycle0", "actionCycle1", "actionCycle2"];
+	readonly SequenceSlot[] _slots = [new(), new(), new()];
+	List<(SequenceSlot Slot, SourceModelSequenceData.Event Event)> _outgoingEvents;
 	float _fade;
-	readonly float[] _rates = [1, 1, 1];
 	ModelSequences _sequences;
 	float _eventTime;
-	float _rate = 1;
 	readonly Dictionary<string, Parameter> _poses = new( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<string, Parameter> _layerWeights = new( StringComparer.OrdinalIgnoreCase );
 	(string Target, string Release)[] _grips = [];
@@ -51,6 +54,19 @@ public sealed class AnimationPlayer : IDisposable
 		public string Name;
 		public string Key;
 		public float Value;
+	}
+
+	// Outgoing clips keep advancing while the graph blends into the next slot.
+	struct SequenceSlot()
+	{
+		public string Clip;
+		public float Rate = 1;
+		public TimeSince RateChanged;
+		public float Offset;
+		public readonly float Time => Offset + RateChanged * Rate;
+		public SourceModelSequenceData Action;
+		public float Duration;
+		public bool ContinueAction;
 	}
 
 	sealed class Overlay
@@ -99,6 +115,9 @@ public sealed class AnimationPlayer : IDisposable
 	/// driven by the pose parameters their axes name. Off, a sequence plays its neutral cell.
 	/// </summary>
 	public bool UseBlendGrids { get; set; }
+	internal string ActionBase { get; set; }
+	internal Dictionary<string, SourceModelSequenceData[]> ActionLayers { get; set; } = new();
+	internal IReadOnlyDictionary<string, string> GripHands { get; init; }
 
 	/// <summary>
 	/// Delta sequences played as the main one blend their grids too, as Titanfall's viewmodel idles and shots do between their
@@ -219,7 +238,7 @@ public sealed class AnimationPlayer : IDisposable
 	public Func<SourceModelSequenceData.Event, bool> PlaysEventSound { get; set; }
 	public string Current { get; private set; }
 	public bool IsReady => _graph.IsValid() && _renderer.IsValid() && _renderer.Animation.Graph == _graph && _renderer.Animation.IsValid;
-	public float Duration { get; private set; }
+	public float Duration => _slots[_slot].Duration;
 	public float ClipDuration( string name )
 	{
 		var clips = _model?.AnimationClips();
@@ -228,6 +247,10 @@ public sealed class AnimationPlayer : IDisposable
 		// A locomotion grid can have a single standing frame at its center and timed strides around it.
 		return _sequences.Get( name )?.BlendGrid.Select( cell => clips.TryGetValue( cell, out var stride ) ? stride.Duration : 0 ).DefaultIfEmpty().Max() ?? 0;
 	}
+	public bool HasPendingEvent( string name ) => IsReady && Current is not null &&
+		( _outgoingEvents?.Any( x => x.Event.Name == name ) == true ||
+		  _sequences.Get( Current )?.Events.Any( e => e.Name == name && e.Cycle * Duration > _eventTime ) == true );
+
 	public float Elapsed => _elapsed;
 	/// <summary>Source can advance a transition once its authored fade-out begins.</summary>
 	public bool InFadeOut => ClipTime >= Duration - (_sequences.Get( Current )?.FadeOut ?? 0);
@@ -238,7 +261,7 @@ public sealed class AnimationPlayer : IDisposable
 	/// A model with none of the choices playable is not tried again.
 	/// </summary>
 	public bool Ensure( SkinnedModelRenderer renderer, IEnumerable<(string Name, bool Loop)> choices, string initial = null,
-		Model animationModel = null, Skeleton targetSkeleton = null, Func<Clip, Clip> retarget = null )
+		Model animationModel = null, Skeleton targetSkeleton = null, Func<Clip, Clip, Clip> retarget = null )
 	{
 		if ( !renderer.IsValid() || !renderer.Model.IsValid() ) return false;
 		animationModel ??= renderer.Model;
@@ -286,7 +309,7 @@ public sealed class AnimationPlayer : IDisposable
 
 		// Plain sequence players only differ by their ordered clips and looping flags.
 		_sharedGraph = targetSkeleton is null && retarget is null && !UseBlendGrids
-			&& Gestures.Count == 0 && OverlayLayers.Count == 0 && BoneLocks.Count == 0;
+			&& Gestures.Count == 0 && OverlayLayers.Count == 0 && BoneLocks.Count == 0 && ActionLayers.Count == 0;
 		if ( _npc?.Renderer == renderer && renderer.GameObject != _npc.GameObject && retarget is null
 			&& _model.AnimationClips().GroundBones is { Length: > 0 } feet )
 		{
@@ -300,7 +323,8 @@ public sealed class AnimationPlayer : IDisposable
 		renderer.Animation.Graph = _graph;
 		renderer.UseAnimGraph = true;
 		// The first state is the graph's default, so the first Play lands on slot 0 without a transition.
-		_slot = -1;
+		_slot = _slots.Length - 1;
+		_interruptSlot = -1;
 		Play( available[0].Name, restart: true );
 		return true;
 	}
@@ -346,7 +370,7 @@ public sealed class AnimationPlayer : IDisposable
 	IEnumerable<string> GraphClips( Model model, IEnumerable<string> choices )
 	{
 		var sequences = ModelSequences.Of( model );
-		var queue = new Queue<string>( choices.Concat( Gestures ).Concat( OverlayLayers.Values.SelectMany( x => x ) )
+		var queue = new Queue<string>( choices.Concat( ActionLayers.Values.SelectMany( variants => variants.Select( s => s.Name ) ) ).Concat( Gestures ).Concat( OverlayLayers.Values.SelectMany( x => x ) )
 			.Concat( (model.GetData<SourceModelPoseLayerData[]>() ?? []).SelectMany( x => x.Clips ) ).Append( DeltaBase ).Append( DeltaBaseCrouch )
 			.Where( x => !string.IsNullOrWhiteSpace( x ) ) );
 		var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
@@ -393,30 +417,43 @@ public sealed class AnimationPlayer : IDisposable
 		_hidden.Clear();
 	}
 
-	Graph BuildGraph( (string Name, bool Loop)[] available, Skeleton targetSkeleton, Func<Clip, Clip> retarget )
+	Graph BuildGraph( (string Name, bool Loop)[] available, Skeleton targetSkeleton, Func<Clip, Clip, Clip> retarget )
 	{
 		var builder = Graph.Builder;
 		builder.WithSkeleton( targetSkeleton ?? _model.AnimationSkeleton() );
+		var clips = _model.AnimationClips();
+		var actions = ActionLayers.Values.SelectMany( variants => variants ).DistinctBy( s => s.Name ).ToDictionary( s => s.Name );
+		var fitted = retarget is null ? null : new Dictionary<string, Clip>( StringComparer.OrdinalIgnoreCase );
 		Clip ResolveClip( string name )
 		{
-			var clip = _model.AnimationClips()[name];
-			return retarget is null ? clip : retarget( clip );
+			if ( retarget is null ) return clips[name];
+			if ( fitted.TryGetValue( name, out var clip ) ) return clip;
+			// Aim layers move the shoulder as well as the wrist. Fit their deltas in the same idle pose as action layers.
+			var reference = clips[name].IsAdditive && ActionBase is not null && clips.TryGetValue( ActionBase, out var idle ) ? idle : null;
+			return fitted[name] = retarget( clips[name], reference );
 		}
 		var selected = builder.IdParameter( "sequence", SlotNames );
-		var names = available.Select( x => x.Name ).ToArray();
-		var slotIds = SlotNames.Select( ( _, i ) => builder.AddControlParameter( $"clip{i}", GraphBuilder.NodeKind.Id,
+		var actionCycles = actions.Count == 0 ? null : ActionCycleNames.Select( name => builder.FloatParameter( name, 0, 1 ) ).ToArray();
+		var idleWeights = !actions.Values.Any( s => !s.Snap ) ? null : IdleWeightNames.Select( name =>
+			builder.AddControlParameter( name, GraphBuilder.NodeKind.Float ) ).ToArray();
+		var slotChoices = actions.Count == 0 ? available : available.Where( x => !ActionLayers.ContainsKey( x.Name ) )
+			.Concat( actions.Values.Select( s => (Name: s.Name, Loop: s.Looping) ) ).DistinctBy( x => x.Name ).ToArray();
+		var names = slotChoices.Select( x => x.Name ).ToArray();
+		var slotIds = SlotNames.Select( ( _, i ) => builder.AddControlParameter( ClipKeys[i], GraphBuilder.NodeKind.Id,
 			new() { DefaultID = names[0], Options = names } ) ).ToArray();
 		var fade = builder.AddControlParameter( "sequenceFade", GraphBuilder.NodeKind.Float, new() { Max = 4 } );
-		var speeds = Enumerable.Range( 0, SlotNames.Length ).Select( slot => builder.AddControlParameter( $"rate{slot}", GraphBuilder.NodeKind.Float,
+		var speeds = Enumerable.Range( 0, SlotNames.Length ).Select( slot => builder.AddControlParameter( RateKeys[slot], GraphBuilder.NodeKind.Float,
 			new() { DefaultFloat = 1, Min = 0, Max = 4 } ) ).ToArray();
 		var aimFrames = targetSkeleton is null && retarget is null && UseBlendGrids && MountContent.Of( _model ) == "hl2dm"
 			? Hl2.CharacterWeaponAim.Frames( _model, _sequences, names ) : null;
-		var poseLayers = (_model.GetData<SourceModelPoseLayerData[]>() ?? []).Where( p => p.Clips.Length >= 2 && p.Clips.Length == p.Positions.Length
+		var poseLayers = (_model.GetData<SourceModelPoseLayerData[]>() ?? []).Where( p => p.Clips.Length >= 2 && p.Clips.Length == (long)p.Positions.Length * (p.SecondAxis?.Positions.Length ?? 1)
 			&& p.Clips.All( HasClip ) ).ToArray();
 		var poseParameters = poseLayers.GroupBy( p => p.Parameter ).ToDictionary( g => g.Key,
 			g => builder.AddControlParameter( $"pose:{g.Key}", GraphBuilder.NodeKind.Float,
 				new() { DefaultFloat = 0, Min = g.SelectMany( p => p.Positions ).Min(), Max = g.SelectMany( p => p.Positions ).Max() } ),
 			StringComparer.OrdinalIgnoreCase );
+		foreach ( var pose in poseLayers )
+			if ( pose.SecondAxis is { } axis ) Parameter( axis );
 		// Only the chosen sequences: checking a blend's clips decodes them.
 		var staticBlends = available.Select( x => _sequences.Get( x.Name ) ).Where( s => s is not null && !string.IsNullOrWhiteSpace( s.BlendParameter ) && s.BlendClips.Length >= 2
 			&& s.BlendClips.Length == s.BlendPositions.Length && s.BlendClips.All( HasClip ) ).ToDictionary( s => s.Name, StringComparer.OrdinalIgnoreCase );
@@ -433,7 +470,7 @@ public sealed class AnimationPlayer : IDisposable
 		// weights and the gesture selection are declared here, ahead of the clips that use them.
 		var gridded = available.Select( x => _sequences.Get( x.Name ) )
 			.Where( s => (UseBlendGrids && s is { Delta: false } || UseDeltaGrids && s is { Delta: true }) && !staticBlends.ContainsKey( s.Name ) && HasGrid( s ) );
-		var clipLayers = available.Select( x => _sequences.Get( x.Name ) )
+		var clipLayers = available.Select( x => x.Name ).Concat( actions.Keys ).Distinct( StringComparer.OrdinalIgnoreCase ).Select( _sequences.Get )
 			.Where( s => UseBlendGrids && s is { Delta: false, AdditiveLayers.Length: > 0 } )
 			.ToDictionary( s => s.Name, s => s.AdditiveLayers.Select( _sequences.Get ).Where( layer => layer is { Delta: true } && HasGrid( layer ) ).ToArray(), StringComparer.OrdinalIgnoreCase );
 		if ( aimFrames is { Count: > 0 } )
@@ -511,7 +548,7 @@ public sealed class AnimationPlayer : IDisposable
 			SourceBlendGrid.Build( builder, sequence, Parameter,
 				clip => Cell( unlayered ? SourceAnimations.UnlayeredClip( clip ) : clip, sequence.Looping ) );
 
-		GraphBuilder.Node BasePose( string name, bool loop, bool unlayered )
+		GraphBuilder.Node BasePose( string name, bool loop, bool unlayered, GraphBuilder.Node cycle )
 		{
 			if ( staticBlends.TryGetValue( name, out var sequence ) )
 			{
@@ -523,8 +560,14 @@ public sealed class AnimationPlayer : IDisposable
 			var metadata = _sequences.Get( name );
 			if ( UseBlendGrids && metadata is { Delta: false } && HasGrid( metadata ) )
 				return Grid( metadata, unlayered );
-			var clip = UseDeltaGrids && metadata is { Delta: true } && HasGrid( metadata ) ? Grid( metadata, unlayered )
-				: builder.Clip( ResolveClip( unlayered ? SourceAnimations.UnlayeredClip( name ) : name ), new() { Looping = metadata?.Looping ?? loop, SampleRootMotion = false } );
+			GraphBuilder.Node clip;
+			if ( UseDeltaGrids && metadata is { Delta: true } && HasGrid( metadata ) ) clip = Grid( metadata, unlayered );
+			else
+			{
+				var animation = ResolveClip( unlayered ? SourceAnimations.UnlayeredClip( name ) : name );
+				clip = cycle is null ? builder.Clip( animation, new() { Looping = metadata?.Looping ?? loop, SampleRootMotion = false } )
+					: builder.TimeControlledClip( animation, cycle, new() { SampleRootMotion = false } );
+			}
 			if ( metadata is not { Delta: true } )
 				return clip;
 			// Source plays a delta sequence chosen as the main one over the reference pose, as Titanfall's viewmodel idles and shots are.
@@ -538,12 +581,40 @@ public sealed class AnimationPlayer : IDisposable
 		// Aiming is authored per sequence. Layer its grids before the state machine blends
 		// the pose, so a run, shot or reload each carries its own arm position.
 		var poseGrids = new Dictionary<string, GraphBuilder.Node>( StringComparer.OrdinalIgnoreCase );
-		GraphBuilder.Node Playback( string name, bool loop )
+		GraphBuilder.Node aimedIdle = null;
+		GraphBuilder.Node Playback( string name, bool loop, bool solve = true, GraphBuilder.Node idleWeight = null, GraphBuilder.Node cycle = null )
 		{
+			if ( solve && actions.TryGetValue( name, out var sequence ) )
+			{
+				var action = sequence.Name;
+				var targets = sequence.IkTargets;
+				GraphBuilder.Node FadeAction( GraphBuilder.Node pose, GraphBuilder.Node idle )
+				{
+					// Keep the action clock advancing even on the first frame of a fade.
+					var blend = builder.Layers( pose );
+					blend.AddLayer( idle, new() { Weight = idleWeight } );
+					return blend;
+				}
+				if ( !sequence.Delta )
+				{
+					var absolute = Playback( action, loop, solve: false, cycle: cycle );
+					absolute = SolveGrips( absolute, targets );
+					return sequence.Snap ? absolute : FadeAction( absolute, Playback( ActionBase, true ) );
+				}
+				var pose = builder.Layers( aimedIdle ??= Playback( ActionBase, true, solve: false ) );
+				// A delta's IK target is absolute in weapon space. It replaces the idle's target for that hand.
+				foreach ( var target in targets )
+					if ( GripHands is null || GripHands.ContainsKey( target.Bone ) )
+						pose.AddLayer( builder.ReferencePose(), new() { BoneMask = builder.BoneMask( target.TargetBone ) } );
+				pose.AddLayer( builder.TimeControlledClip( ResolveClip( action ), cycle, new() { SampleRootMotion = false } ), new() { BlendMode = GraphBuilder.LayerBlendMode.Additive, IgnoreEvents = true } );
+				var solved = SolveGrips( pose,
+					targets.Concat( _sequences.Get( ActionBase ).IkTargets ).DistinctBy( target => target.Bone ) );
+				return sequence.Snap ? solved : FadeAction( solved, Playback( ActionBase, true ) );
+			}
 			if ( !clipLayers.TryGetValue( name, out var companions ) || companions.Length == 0 )
-				return BasePose( name, loop, false );
+				return BasePose( name, loop, false, cycle );
 
-			var layered = builder.Layers( BasePose( name, loop, _model.AnimationClips().ContainsKey( SourceAnimations.UnlayeredClip( name ) ) ) );
+			var layered = builder.Layers( BasePose( name, loop, _model.AnimationClips().ContainsKey( SourceAnimations.UnlayeredClip( name ) ), cycle ) );
 			foreach ( var companion in companions )
 			{
 				if ( !poseGrids.TryGetValue( companion.Name, out var grid ) )
@@ -557,9 +628,18 @@ public sealed class AnimationPlayer : IDisposable
 			GraphBuilder.Node result = layered;
 			if ( aimFrames is not null && aimFrames.TryGetValue( name, out var frame ) )
 				result = Hl2.CharacterWeaponAim.Apply( builder, result, frame, poseParameters["aim_pitch"], poseParameters["aim_yaw"] );
-			var targets = companions.SelectMany( companion => companion.IkTargets ).DistinctBy( target => target.Bone );
-			foreach ( var target in targets.Concat( _sequences.Get( name ).IkTargets ) )
+			if ( !solve ) return result;
+			var companionTargets = companions.SelectMany( companion => companion.IkTargets ).DistinctBy( target => target.Bone );
+			return SolveGrips( result, companionTargets.Concat( _sequences.Get( name ).IkTargets ) );
+		}
+
+		GraphBuilder.Node SolveGrips( GraphBuilder.Node result, IEnumerable<SourceModelSequenceData.IkTarget> targets )
+		{
+			foreach ( var target in targets )
+			{
+				if ( GripHands is not null && !GripHands.ContainsKey( target.Bone ) ) continue;
 				result = builder.TwoBoneIK( result, target.Bone, builder.BoneTarget( target.TargetBone ), new() { WorldSpace = false, BlendTime = 0 } );
+			}
 			return result;
 		}
 
@@ -601,7 +681,7 @@ public sealed class AnimationPlayer : IDisposable
 		{
 			var machine = builder.StateMachine();
 			GraphBuilder.StateMachineBuilder.State State( int i ) => machine.AddState( builder.SpeedScale( builder.IdBasedSelector( slotIds[i],
-				available.Select( x => (x.Name, Playback( x.Name, x.Loop )) ) ), speeds[i] ) );
+				slotChoices.Select( x => (x.Name, Playback( x.Name, x.Loop, idleWeight: idleWeights?[i], cycle: actions.ContainsKey( x.Name ) ? actionCycles[i] : null )) ) ), speeds[i] ) );
 			// During an interrupted fade both previous slots still contribute to the outgoing pose.
 			var states = SlotNames.Select( ( _, i ) => State( i ) ).ToArray();
 			var transition = new GraphBuilder.TransitionSettings { DurationOverride = fade, BlendEasing = GraphBuilder.Easing.InOutSine, CanBeForced = true };
@@ -667,9 +747,10 @@ public sealed class AnimationPlayer : IDisposable
 		}
 		foreach ( var pose in poseLayers )
 		{
-			var blend = builder.BlendSpace( poseParameters[pose.Parameter], looping: false );
-			for ( var i = 0; i < pose.Clips.Length; i++ )
-				blend.Add( pose.Positions[i], builder.Pose( ResolveClip( pose.Clips[i] ), new GraphBuilder.PoseSettings() ) );
+			var x = new SourceModelSequenceData.BlendAxis { Parameter = pose.Parameter, Positions = pose.Positions };
+			var grid = new SourceModelSequenceData { BlendAxes = pose.SecondAxis is { } y ? [x, y] : [x], BlendGrid = pose.Clips };
+			var blend = SourceBlendGrid.Build( builder, grid, axis => poseParameters[axis.Parameter],
+				clip => builder.Pose( ResolveClip( clip ), new GraphBuilder.PoseSettings() ) );
 			layers.AddLayer( blend, new() { BlendMode = GraphBuilder.LayerBlendMode.Additive, IgnoreEvents = true } );
 		}
 		if ( _gestures.Length > 0 )
@@ -683,6 +764,10 @@ public sealed class AnimationPlayer : IDisposable
 		for ( var i = 0; i < locks.Length; i++ )
 			root = builder.TwoBoneIK( root, locks[i].Effector, builder.BoneTarget( locks[i].Target ), new() { WorldSpace = false, Weight = lockWeights[i], BlendTime = 0 } );
 		for ( var i = 0; i < _feet.Length; i++ ) root = _feet[i].Build( builder, root, groundParameters[i] );
+		// Fit the human wrists after the weapon has blended its aim, actions and grip releases.
+		if ( GripHands is not null )
+			foreach ( var (source, hand) in GripHands )
+				root = builder.TwoBoneIK( root, hand, builder.BoneTarget( source + "_grip" ), new() { WorldSpace = false, BlendTime = 0 } );
 		return builder.Create( root, "Mounted animation" );
 	}
 
@@ -776,7 +861,20 @@ public sealed class AnimationPlayer : IDisposable
 		return true;
 	}
 
-	public void Play( string name, float rate = 1, bool restart = false, bool blend = false )
+	/// <summary>Temporarily shows a silent action while the underlying action and its events keep advancing.</summary>
+	internal bool TryInterruptAction( string name )
+	{
+		if ( _slots[_slot].Action is null || !ActionLayers.TryGetValue( name, out var variants ) || variants.Length != 1 ) return false;
+		var action = variants[0];
+		if ( action.Looping || action.Events.Length != 0 ) return false;
+		var slot = ((_interruptSlot < 0 ? _slot : _interruptSlot) + 1) % _slots.Length;
+		if ( slot == _slot ) slot = (slot + 1) % _slots.Length;
+		_slots[slot] = new() { Clip = action.Name, Action = action, Duration = ClipDuration( action.Name ), RateChanged = 0 };
+		_interruptSlot = slot;
+		return true;
+	}
+
+	public void Play( string name, float rate = 1, bool restart = false, bool blend = false, string finishEvent = null, bool continueAction = false )
 	{
 		if ( _model?.AnimationClips().ContainsKey( name ?? "" ) != true ) return;
 		if ( Current != name || restart )
@@ -784,37 +882,78 @@ public sealed class AnimationPlayer : IDisposable
 			// Flush the last interval before changing clips, including cycle-one
 			// events when the caller switches to idle on the finishing frame.
 			if ( Current is not null ) DispatchEvents();
-			_fade = _sequences.Get( Current ?? "" ) is { } outgoing && _sequences.Get( name ) is { } incoming
-				? incoming.Snap && !blend ? 0 : MathF.Min( outgoing.FadeOut, incoming.FadeIn ) : 0.08f;
+			// A new shot can restart the clip just before the previous round ejects.
+			// Keep sampling that event on the outgoing clip's original playback clock.
+			if ( finishEvent is not null && Current == name && _sequences.Get( name ) is { } repeated )
+			{
+				var slotAtRestart = _slots[_slot];
+				foreach ( var evt in repeated.Events )
+					if ( evt.Name == finishEvent && evt.Cycle * slotAtRestart.Duration > _eventTime )
+						(_outgoingEvents ??= []).Add( (slotAtRestart, evt) );
+			}
+			var previous = _slots[_slot].Action;
+			var outgoing = previous ?? _sequences.Get( Current ?? "" );
+			var action = ActionLayers.TryGetValue( name, out var variants )
+				? variants.Length == 1 ? variants[0] : _sequences.Get( ModelSequences.Pick( variants, Random.Shared, previous?.Name ) )
+				: null;
+			var incoming = action ?? _sequences.Get( name );
+			// The action already blends from its base pose using the authored fade.
+			var fromActionBase = action is not null && Current == ActionBase;
+			_fade = incoming is null || outgoing is null ? 0.08f
+				: !blend && (incoming.Snap || fromActionBase) ? 0 : MathF.Min( outgoing.FadeOut, incoming.FadeIn );
 			Current = name;
-			Duration = ClipDuration( name );
+			var played = action?.Name ?? name;
 			_elapsed = 0;
-			_rateStarted = _clipOffset = 0;
 			_eventTime = -0.0001f;
-			_slot = (_slot + 1) % SlotNames.Length;
-			_slotClips[_slot] = name;
+			_slot = ((_interruptSlot < 0 ? _slot : _interruptSlot) + 1) % SlotNames.Length;
+			_interruptSlot = -1;
+			_slots[_slot] = new() { Clip = played, Action = action, ContinueAction = continueAction && previous is not null, Duration = ClipDuration( played ), RateChanged = 0 };
 		}
 		rate = Math.Clamp( rate, 0.01f, 4 );
-		if ( rate != _rate )
+		ref var slot = ref _slots[_slot];
+		if ( rate != slot.Rate )
 		{
-			_clipOffset = ClipTime;
-			_rateStarted = _elapsed;
-			_rate = rate;
+			slot.Offset = slot.Time;
+			slot.RateChanged = 0;
+			slot.Rate = rate;
 		}
-		_rates[_slot] = _rate;
 	}
 
-	internal void ApplySequence( SkinnedModelRenderer renderer )
+	internal void ApplySequence( SkinnedModelRenderer renderer, bool snap = false )
 	{
 		var parameters = renderer.Animation.Parameters;
-		parameters.TrySet( "clip0", _slotClips[0] ?? Current );
-		parameters.TrySet( "clip1", _slotClips[1] ?? Current );
-		parameters.TrySet( "clip2", _slotClips[2] ?? Current );
-		parameters.TrySet( "rate2", _rates[2] );
-		parameters.TrySet( "sequenceFade", _fade );
-		parameters.TrySet( "sequence", SlotNames[_slot] );
-		parameters.TrySet( "rate0", _rates[0] );
-		parameters.TrySet( "rate1", _rates[1] );
+		var visibleSlot = _slot;
+		var fade = _fade;
+		if ( _interruptSlot >= 0 )
+		{
+			ref readonly var interrupt = ref _slots[_interruptSlot];
+			var remaining = interrupt.Duration - interrupt.Time;
+			if ( remaining > interrupt.Action.FadeOut )
+			{
+				visibleSlot = _interruptSlot;
+				fade = interrupt.Action.FadeIn;
+			}
+			else fade = interrupt.Action.FadeOut;
+			if ( remaining <= 0 ) _interruptSlot = -1;
+		}
+		parameters.TrySet( "sequenceFade", snap ? 0f : fade );
+		// Sample the action and its authored fade on the same clock, including on the frame a replicated reload arrives.
+		for ( var i = 0; i < _slots.Length; i++ )
+		{
+			ref readonly var slot = ref _slots[i];
+			parameters.TrySet( ClipKeys[i], slot.Clip ?? Current );
+			parameters.TrySet( RateKeys[i], slot.Rate );
+			if ( slot.Action is not { } layer ) continue;
+			var time = slot.Time;
+			var cycle = slot.Duration > 0 ? time / slot.Duration : 0;
+			parameters.TrySet( ActionCycleNames[i], layer.Looping ? cycle % 1 : cycle.Clamp( 0, 1 ) );
+			if ( layer.Snap ) continue;
+			var weight = 1f;
+			if ( !slot.ContinueAction && layer.FadeIn > 0 ) weight = MathF.Min( weight, time / layer.FadeIn );
+			if ( !layer.Looping && layer.FadeOut > 0 ) weight = MathF.Min( weight, (slot.Duration - time) / layer.FadeOut );
+			parameters.TrySet( IdleWeightNames[i], i == _interruptSlot ? 0f : 1 - weight.Clamp( 0, 1 ) );
+		}
+		parameters.TrySet( "sequence", SlotNames[visibleSlot] );
 		foreach ( var pose in _poses.Values )
 			parameters.TrySet( pose.Key, _axes.TryGetValue( pose.Name, out var axis ) ? Wrap( axis, pose.Value ) : pose.Value );
 	}
@@ -822,6 +961,16 @@ public sealed class AnimationPlayer : IDisposable
 	public void Tick()
 	{
 		if ( !IsReady ) return;
+
+		// A client clock correction can move an in-progress clip behind events it already played.
+		ref var currentSlot = ref _slots[_slot];
+		if ( _eventTime >= 0 && currentSlot.Time < _eventTime && currentSlot.Rate > 0 )
+		{
+			var lost = _eventTime - currentSlot.Time;
+			currentSlot.Offset += lost;
+			_elapsed += lost / currentSlot.Rate;
+		}
+
 		ApplySequence( _renderer );
 		if ( _feet.Length > 0 )
 		{
@@ -912,6 +1061,16 @@ public sealed class AnimationPlayer : IDisposable
 
 	void DispatchEvents()
 	{
+		if ( _outgoingEvents is { Count: > 0 } )
+		{
+			for ( var i = _outgoingEvents.Count - 1; i >= 0; i-- )
+			{
+				var (slot, evt) = _outgoingEvents[i];
+				if ( slot.Time < evt.Cycle * slot.Duration ) continue;
+				_outgoingEvents.RemoveAt( i );
+				EventFired?.Invoke( evt );
+			}
+		}
 		PlayLateSounds();
 		StopClipTracks( false );
 		var current = Current;
@@ -921,6 +1080,7 @@ public sealed class AnimationPlayer : IDisposable
 		var time = ClipTime;
 		var end = sequence.Looping ? time : MathF.Min( time, duration );
 		var previousTime = _eventTime;
+		if ( end <= previousTime ) return;
 		// Play can flush events again from a callback before it switches clips.
 		_eventTime = end;
 		var firstLoop = sequence.Looping ? Math.Max( 0, (int)(previousTime / duration) ) : 0;
@@ -1010,6 +1170,7 @@ public sealed class AnimationPlayer : IDisposable
 		_graph = null;
 		_model = null;
 		Current = null;
-		Duration = 0;
+		Array.Fill( _slots, new SequenceSlot() );
+		_outgoingEvents?.Clear();
 	}
 }
