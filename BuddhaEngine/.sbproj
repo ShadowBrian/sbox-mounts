@@ -1,0 +1,25 @@
+{
+  "Title": "BuddhaEngine",
+  "Type": "mount",
+  "Org": "local",
+  "OrgTitle": null,
+  "Ident": "buddha",
+  "Schema": 1,
+  "IncludeSourceFiles": false,
+  "Resources": null,
+  "PublishUsedAssetsOnly": false,
+  "PackageReferences": [],
+  "EditorReferences": null,
+  "Mounts": [
+    "costume_quest",
+    "brutal_legend"
+  ],
+  "IsStandaloneOnly": false,
+  "AI": {
+    "EnableMcpCommunication": true
+  },
+  "Metadata": {
+    "ParentPackage": "facepunch.sandbox",
+    "StartupScene": "scenes/sandbox.scene"
+  }
+}
