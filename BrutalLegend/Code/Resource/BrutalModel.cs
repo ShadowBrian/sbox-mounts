@@ -46,9 +46,8 @@ public struct SkinnedVertex
 }
 
 /// <summary>
-/// Loads a Brütal Legend <c>Mesh</c> entry and converts it to an s&amp;box <see cref="Model"/>.
-/// Folds <c>_lod1.._lod7</c> meshes into the LOD chain, attaches the rig and animations when
-/// present, and builds physics collision (ragdolls for biped characters, hulls/meshes for props).
+/// Loads a Brütal Legend <c>Mesh</c> entry at LOD0 and converts it to an s&amp;box <see cref="Model"/>,
+/// attaching the rig, animations, and physics collision (ragdolls for biped characters, hulls/meshes for props).
 /// </summary>
 public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<BrutalLegendMount>
 {
@@ -124,7 +123,7 @@ public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<Bru
 
 		var lod0 = new Lod0Geometry();
 
-		int AddSubmeshes( BudhaMesh source, int lod )
+		int AddSubmeshes( BudhaMesh source )
 		{
 			int added = 0;
 
@@ -168,21 +167,14 @@ public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<Bru
 								weights
 							);
 
-							if ( lod == 0 )
-							{
-								int primaryBone = PickPrimaryBone( b0, b1, b2, b3, weights );
-								if ( !lod0.BoneVertices.TryGetValue( primaryBone, out var list ) )
-									lod0.BoneVertices[primaryBone] = list = [];
-								list.Add( pos );
-							}
+							int primaryBone = PickPrimaryBone( b0, b1, b2, b3, weights );
+							if ( !lod0.BoneVertices.TryGetValue( primaryBone, out var list ) )
+								lod0.BoneVertices[primaryBone] = list = [];
+							list.Add( pos );
 						}
 
-						if ( lod == 0 )
-							lod0.HasSkinnedSubmesh = true;
-
+						lod0.HasSkinnedSubmesh = true;
 						sboxMesh.CreateVertexBuffer( sub.VertCount, vertices );
-						sboxMesh.CreateIndexBuffer( indices.Length, indices );
-						sboxMesh.Bounds = BBox.FromPoints( pts );
 					}
 					else
 					{
@@ -199,11 +191,12 @@ public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<Bru
 						}
 
 						sboxMesh.CreateVertexBuffer( sub.VertCount, vertices );
-						sboxMesh.CreateIndexBuffer( indices.Length, indices );
-						sboxMesh.Bounds = BBox.FromPoints( pts );
 					}
 
-					if ( lod == 0 && indices.Length >= 3 )
+					sboxMesh.CreateIndexBuffer( indices.Length, indices );
+					sboxMesh.Bounds = BBox.FromPoints( pts );
+
+					if ( indices.Length >= 3 )
 					{
 						int baseVertex = lod0.AllPositions.Count;
 						lod0.AllPositions.AddRange( pts );
@@ -212,7 +205,7 @@ public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<Bru
 						lod0.SubmeshPoints.Add( pts );
 					}
 
-					builder.AddMesh( sboxMesh, lod );
+					builder.AddMesh( sboxMesh, 0 );
 					added++;
 				}
 				catch ( Exception e )
@@ -226,7 +219,7 @@ public sealed partial class BrutalModel( BudhaEntry entry ) : ResourceLoader<Bru
 
 		// Render at full LOD0 detail (2009 Xbox 360 _lod1.._lod7 meshes are very aggressive
 		// and unnecessary on modern GPUs; skipping them also speeds up model loading).
-		int built = AddSubmeshes( mesh, 0 );
+		int built = AddSubmeshes( mesh );
 
 		if ( built == 0 )
 			return null;

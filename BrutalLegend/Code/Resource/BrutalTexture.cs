@@ -1,5 +1,4 @@
 using System;
-using System.Text;
 
 namespace BrutalLegend;
 
@@ -18,7 +17,7 @@ public sealed class BrutalTexture( BudhaEntry entry ) : ResourceLoader<BrutalLeg
 	/// <summary>Slices the DDS image out of a texture payload (strips the Buddha header).</summary>
 	internal static byte[] ExtractDds( byte[] blob )
 	{
-		int off = IndexOf( blob, "DDS " );
+		int off = blob.AsSpan().IndexOf( "DDS "u8 );
 		return off < 0 ? null : blob[off..];
 	}
 
@@ -38,17 +37,5 @@ public sealed class BrutalTexture( BudhaEntry entry ) : ResourceLoader<BrutalLeg
 			.WithMips()
 			.WithName( entry.FullPath )
 			.Finish();
-	}
-
-	static int IndexOf( byte[] hay, string needle )
-	{
-		var n = Encoding.ASCII.GetBytes( needle );
-		for ( int i = 0; i + n.Length <= hay.Length; i++ )
-		{
-			int k = 0;
-			while ( k < n.Length && hay[i + k] == n[k] ) k++;
-			if ( k == n.Length ) return i;
-		}
-		return -1;
 	}
 }

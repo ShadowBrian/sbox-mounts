@@ -46,14 +46,12 @@ public sealed class BudhaAnimation
 		if ( chunk < 0 )
 			return null;
 
-		var a = new BudhaAnimation { Name = name };
-		a.FrameRate = ReadF32( blob, chunk + 0x08 );
-		if ( a.FrameRate <= 1f || a.FrameRate > 240f )
-			a.FrameRate = 30f;
-
-		a.FrameCount = ReadU16( blob, chunk + 0x10 );
-		if ( a.FrameCount <= 0 || a.FrameCount > 20000 )
-			return null;
+		var a = new BudhaAnimation
+		{
+			Name = name,
+			FrameRate = ReadF32( blob, chunk + 0x08 ),
+			FrameCount = ReadU16( blob, chunk + 0x10 )
+		};
 
 		int poseCount = ReadU16( blob, chunk + 0x16 );
 		if ( poseCount <= 0 || poseCount > 4096 )
@@ -101,7 +99,7 @@ public sealed class BudhaAnimation
 		int sclStride = sclFmt == 0 ? 12 : 6;
 		int posStride = posFmt == 0 ? 12 : 6;
 
-		Func<byte[], int, Rotation> readRot = rotFmt == 0 ? ReadFloat4Quat : ReadQuatDefault;
+		Func<byte[], int, Rotation> readRot = rotFmt == 0 ? ReadFloat4Quat : ReadQuat;
 		Func<byte[], int, Vector3> readScl = sclFmt == 0 ? ReadFloat3One : ReadHalf3One;
 		Func<byte[], int, Vector3> readPos = posFmt == 0 ? ReadFloat3Zero : ReadHalf3Zero;
 
@@ -111,7 +109,6 @@ public sealed class BudhaAnimation
 			int track = ReadU16( blob, p0 + i * 2 );
 			if ( track >= trackCount ) continue;
 			int bone = boneMap[track];
-			if ( bone < 0 ) continue;
 			a._staticRot[bone] = readRot( blob, arrRot + i * rotStride );
 			if ( bone > a.MaxBoneIndex ) a.MaxBoneIndex = bone;
 		}
@@ -121,7 +118,6 @@ public sealed class BudhaAnimation
 			int track = ReadU16( blob, p1 + i * 2 );
 			if ( track >= trackCount ) continue;
 			int bone = boneMap[track];
-			if ( bone < 0 ) continue;
 			a._staticScale[bone] = readScl( blob, arrScl + i * sclStride );
 			if ( bone > a.MaxBoneIndex ) a.MaxBoneIndex = bone;
 		}
@@ -131,7 +127,6 @@ public sealed class BudhaAnimation
 			int track = ReadU16( blob, p2 + i * 2 );
 			if ( track >= trackCount ) continue;
 			int bone = boneMap[track];
-			if ( bone < 0 ) continue;
 			a._staticPos[bone] = readPos( blob, arrPos + i * posStride );
 			if ( bone > a.MaxBoneIndex ) a.MaxBoneIndex = bone;
 		}
@@ -233,11 +228,11 @@ public sealed class BudhaAnimation
 	/// Transforms are composed in Buddha space and converted to s&amp;box model space, matching
 	/// the model's model-space bind transforms.
 	/// </summary>
-	public bool AppendTo( ModelBuilder builder, BudhaRig rig, Func<Vector3, Vector3> convertPos, Func<Rotation, Rotation> convertRot )
+	public void AppendTo( ModelBuilder builder, BudhaRig rig, Func<Vector3, Vector3> convertPos, Func<Rotation, Rotation> convertRot )
 	{
 		int boneCount = rig.Bones.Length;
 		if ( boneCount == 0 || MaxBoneIndex < 0 || MaxBoneIndex >= boneCount )
-			return false;
+			return;
 
 		var parent = new int[boneCount];
 		var bindModel = new Transform[boneCount];
@@ -315,21 +310,21 @@ public sealed class BudhaAnimation
 			foreach ( var tr in block.Pos )
 			{
 				var t = local[tr.Bone];
-				t.Position = Sample( tr, blockFrame, ( a, b, alpha ) => a + (b - a) * alpha );
+				t.Position = Sample( tr, blockFrame, static ( a, b, alpha ) => Vector3.Lerp( a, b, alpha ) );
 				local[tr.Bone] = t;
 			}
 
 			foreach ( var tr in block.Scale )
 			{
 				var t = local[tr.Bone];
-				t.Scale = Sample( tr, blockFrame, ( a, b, alpha ) => a + (b - a) * alpha );
+				t.Scale = Sample( tr, blockFrame, static ( a, b, alpha ) => Vector3.Lerp( a, b, alpha ) );
 				local[tr.Bone] = t;
 			}
 
 			foreach ( var tr in block.Rot )
 			{
 				var t = local[tr.Bone];
-				t.Rotation = Sample( tr, blockFrame, Slerp );
+				t.Rotation = Sample( tr, blockFrame, static ( a, b, alpha ) => Rotation.Slerp( a, b, alpha ) );
 				local[tr.Bone] = t;
 			}
 
@@ -351,8 +346,6 @@ public sealed class BudhaAnimation
 
 			animation.AddFrame( localFrame );
 		}
-
-		return true;
 	}
 
 	static Transform Resolve( int i, Transform[] local, Transform[] model, bool[] done, int[] parent )
@@ -383,28 +376,6 @@ public sealed class BudhaAnimation
 		int t0 = times[k], t1 = times[k + 1];
 		float alpha = t1 == t0 ? 1f : (frame - t0) / (float)(t1 - t0);
 		return lerp( values[k], values[k + 1], Math.Clamp( alpha, 0f, 1f ) );
-	}
-
-	static Rotation Slerp( Rotation a, Rotation b, float t )
-	{
-		float ax = a.x, ay = a.y, az = a.z, aw = a.w;
-		float bx = b.x, by = b.y, bz = b.z, bw = b.w;
-
-		float dot = ax * bx + ay * by + az * bz + aw * bw;
-		if ( dot < 0f )
-		{
-			bx = -bx; by = -by; bz = -bz; bw = -bw;
-			dot = -dot;
-		}
-
-		if ( dot > 0.9995f )
-			return new Rotation( ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t, aw + (bw - aw) * t ).Normal;
-
-		float theta = MathF.Acos( Math.Clamp( dot, -1f, 1f ) );
-		float sin = MathF.Sin( theta );
-		float s0 = MathF.Sin( (1f - t) * theta ) / sin;
-		float s1 = MathF.Sin( t * theta ) / sin;
-		return new Rotation( ax * s0 + bx * s1, ay * s0 + by * s1, az * s0 + bz * s1, aw * s0 + bw * s1 );
 	}
 
 	static int FindDnap( byte[] d )
@@ -446,7 +417,6 @@ public sealed class BudhaAnimation
 		return v;
 	}
 
-	static Rotation ReadQuatDefault( byte[] d, int o ) => ReadQuat( d, o );
 	static Rotation ReadFloat4Quat( byte[] d, int o )
 	{
 		if ( o < 0 || o + 16 > d.Length )

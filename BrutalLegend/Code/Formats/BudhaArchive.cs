@@ -11,22 +11,6 @@ namespace BrutalLegend;
 /// </summary>
 public sealed class BudhaArchive : IDisposable
 {
-	// Types whose uncompressed payload begins with a 4-byte length prefix.
-	static readonly HashSet<string> SizeHeaderTypes = new( StringComparer.OrdinalIgnoreCase )
-	{
-		"Texture", "MeshSet", "Material", "Cutscene", "StringTable", "GibData", "Outfit",
-		"AudioProgrammerReport", "AudioEnvironment", "AudioWavbankMarkers", "AudioWavebankData",
-		"SimulationData", "Stance", "ComboPose", "ComboAnim", "AmbMeshDefinition", "Climate", "Weather",
-		"OceanData", "TerrainMaterial", "LootLookup", "LobbyRulesAttributes", "DLCLobbyAttributes", "Buff",
-		"MechItem", "SpawnManagerAttributes", "ShiftStory", "SpawnEvent", "VidSubtitles", "Effect",
-		"RigidBodyEventData", "EffectTable", "Story", "LevelData", "DUIMovie", "ResourceBuildStamp",
-		"Chatter", "MusicSet", "WarChest", "Experience", "GameSettings", "LoadingBackgroundSets",
-		"RegimentChallengeTab", "AchievementRequirementData", "CameraSettings", "DamageResponseTable",
-		"ControllerConfig", "LevelList", "LootTableInfo", "AmbientVignettes", "Loadout", "DriverOutfit",
-		"PilotList", "RichPresenceInfo", "MissionData", "BuffEffectTable", "BuffEffectsData",
-		"VisualTypeDefinitions", "CommonLineCodes", "FlashConfig", "InputAliases", "AttachmentPointTable",
-	};
-
 	public List<BudhaEntry> Files { get; } = [];
 
 	readonly Stream _payload;
@@ -82,7 +66,6 @@ public sealed class BudhaArchive : IDisposable
 		ReadBytes( br, 4 );                                  // Delim2
 
 		bool v5 = ver[0] == 5;                               // Stacking layout; BL uses v2
-		bool compressedMask8 = v5;                           // v5 compressed bit = 0x8, v2 = 0x4
 
 		// File-type table.
 		br.BaseStream.Seek( fileTypeOffset, SeekOrigin.Begin );
@@ -96,22 +79,13 @@ public sealed class BudhaArchive : IDisposable
 
 		// File index: FileCount x 16-byte bit-packed records.
 		br.BaseStream.Seek( fileIndexOffset, SeekOrigin.Begin );
-		var records = new (int contentSize, int size, long offset, int nameOff, int typeIdx, int compFlag)[fileCount];
+		var records = new (int size, long offset, int nameOff, int typeIdx, int compFlag)[fileCount];
 		for ( int i = 0; i < fileCount; i++ )
 		{
 			var d = ReadBytes( br, 16 );
-			if ( v5 )
-			{
-				records[i] = ( (int)BitExtract( d, 0, 24 ), (int)BitExtract( d, 93, 23 ),
-					(long)BitExtract( d, 64, 29 ), (int)BitExtract( d, 24, 21 ), (int)BitExtract( d, 116, 8 ),
-					(int)BitExtract( d, 124, 4 ) );
-			}
-			else
-			{
-				records[i] = ( (int)BitExtract( d, 0, 23 ), (int)BitExtract( d, 41, 22 ),
-					(long)BitExtract( d, 63, 30 ), (int)BitExtract( d, 96, 21 ), (int)BitExtract( d, 117, 7 ),
-					(int)BitExtract( d, 124, 4 ) );
-			}
+			records[i] = v5
+				? ((int)BitExtract( d, 93, 23 ), (long)BitExtract( d, 64, 29 ), (int)BitExtract( d, 24, 21 ), (int)BitExtract( d, 116, 8 ), (int)BitExtract( d, 124, 4 ))
+				: ((int)BitExtract( d, 41, 22 ), (long)BitExtract( d, 63, 30 ), (int)BitExtract( d, 96, 21 ), (int)BitExtract( d, 117, 7 ), (int)BitExtract( d, 124, 4 ));
 		}
 
 		// Resolve names from the string pool.
@@ -129,12 +103,9 @@ public sealed class BudhaArchive : IDisposable
 				Archive = this,
 				FullPath = name,
 				TypeName = typeName,
-				HasSizeHeader = SizeHeaderTypes.Contains( typeName ),
 				Offset = r.offset,
 				Size = r.size,
-				ContentSize = r.contentSize,
-				CompressFlag = r.compFlag,
-				Compressed = (r.compFlag & (compressedMask8 ? 0x8 : 0x4)) != 0,
+				Compressed = (r.compFlag & (v5 ? 0x8 : 0x4)) != 0,
 			} );
 		}
 	}

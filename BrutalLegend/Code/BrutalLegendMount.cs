@@ -101,7 +101,7 @@ public sealed partial class BrutalLegendMount : BaseGameMount
 			switch ( entry.TypeName.ToLowerInvariant() )
 			{
 				case "mesh":
-					// _lod1.._lod7 are folded into their base model's LOD chain.
+					// Skip _lod1.._lod7 when a base LOD0 mesh exists (rendered at full detail).
 					if ( BudhaEntry.TryGetLodBaseName( entry.FullPath, out var lodBase )
 						&& _index.ContainsKey( IndexKey( lodBase, "mesh" ) ) )
 						break;
@@ -342,15 +342,20 @@ public sealed partial class BrutalLegendMount : BaseGameMount
 			if ( semi < 0 || semi - at > 256 )
 				continue;
 
-			var meshPath = body[(at + 1)..semi].Trim().Replace( '\\', '/' );
-			if ( meshPath.EndsWith( ".dae", StringComparison.OrdinalIgnoreCase ) )
-				meshPath = meshPath[..^4];
-			else if ( meshPath.EndsWith( ".mesh", StringComparison.OrdinalIgnoreCase ) )
-				meshPath = meshPath[..^5];
-
+			var meshPath = NormalizeMeshPath( body[(at + 1)..semi] );
 			if ( GetFile( meshPath, "Mesh" ) is not null )
 				directMesh[protoName] = meshPath;
 		}
+	}
+
+	internal static string NormalizeMeshPath( string path )
+	{
+		path = path.Trim().Replace( '\\', '/' );
+		if ( path.EndsWith( ".dae", StringComparison.OrdinalIgnoreCase ) )
+			return path[..^4];
+		if ( path.EndsWith( ".mesh", StringComparison.OrdinalIgnoreCase ) )
+			return path[..^5];
+		return path;
 	}
 
 	static string IndexKey( string name, string typeName ) =>

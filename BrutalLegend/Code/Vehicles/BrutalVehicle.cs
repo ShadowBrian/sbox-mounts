@@ -25,7 +25,6 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 	sealed class WheelState
 	{
 		public int BoneIndex;
-		public string BoneName;
 		public Vector3 RestPos;
 		public Rotation RestRot;
 		public Vector3 SpinAxis;
@@ -90,83 +89,13 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 			Renderer.GameObject.LocalScale = Vector3.One * _scale;
 
 		InitWheels();
-		SyncSeatPosition();
-		EnsureAccessories();
 
 		if ( Networking.IsHost && _body.IsValid() && _def is not null )
 		{
 			_body.MassOverride = _def.Mass;
 			_body.OverrideMassCenter = true;
-			_body.MassCenterOverride = new Vector3( 0f, 0f, -10f );
+			_body.MassCenterOverride = new Vector3( 0f, 0f, _def.IsTwoWheeler ? 12f : -10f );
 			_body.ResetInertiaTensor();
-		}
-	}
-
-	void SyncSeatPosition()
-	{
-		if ( _def is null || !Seat.IsValid() || !Renderer.IsValid() || Renderer.Model is null )
-			return;
-
-		var rawBounds = Renderer.Model.Bounds;
-		var scaledBounds = new BBox( rawBounds.Mins * _scale, rawBounds.Maxs * _scale );
-
-		var seatBone = Renderer.Model.Bones.GetBone( _def.SeatBone ) ?? Renderer.Model.Bones.GetBone( "Seat" );
-		const float CitizenSitPelvisOffset = 29f;
-		if ( seatBone is not null )
-			Seat.GameObject.LocalPosition = (seatBone.LocalTransform.Position + _def.SeatOffset) * _scale + Vector3.Down * CitizenSitPelvisOffset;
-
-		if ( Seat.EyePosition.IsValid() )
-			Seat.EyePosition.LocalPosition = new Vector3( 4f, 0f, 52f );
-
-		if ( GetComponent<BoxCollider>() is { } box )
-		{
-			float groundZ = MathF.Max( 0f, scaledBounds.Mins.z );
-			float wheelClearance = MathF.Min( _def.WheelRadius * _scale * 0.85f, scaledBounds.Size.z * 0.35f );
-			var colBox = new BBox(
-				new Vector3( scaledBounds.Mins.x * 0.90f, scaledBounds.Mins.y * 0.85f, groundZ + wheelClearance ),
-				new Vector3( scaledBounds.Maxs.x * 0.90f, scaledBounds.Maxs.y * 0.85f, scaledBounds.Maxs.z * 0.92f )
-			);
-			box.Center = colBox.Center;
-			box.Scale = Vector3.Max( colBox.Size, new Vector3( 36f, 24f, 24f ) );
-		}
-
-		if ( Seat.ExitPoints is null || Seat.ExitPoints.Length == 0 )
-			Seat.ExitPoints = BrutalVehiclePrefab.CreateExitPoints( GameObject, scaledBounds );
-	}
-
-	async void EnsureAccessories()
-	{
-		if ( _def?.Accessories is not { Length: > 0 } || !Renderer.IsValid() )
-			return;
-
-		var mount = BrutalLegendMount.Current;
-		if ( mount is null )
-			return;
-
-		var accParent = Renderer.GameObject;
-		for ( int i = 0; i < _def.Accessories.Length; i++ )
-		{
-			var name = $"Accessory_{i}";
-			if ( accParent.Children.Any( c => c.Name == name ) )
-				continue;
-
-			var model = await Model.LoadAsync( $"mount://{mount.Ident}/{_def.Accessories[i]}.vmdl" );
-			if ( model is null || model.IsError || !IsValid || !Renderer.IsValid() )
-				continue;
-
-			var accGo = new GameObject( accParent, true, name );
-			if ( model.BoneCount > 0 )
-			{
-				var accSkinned = accGo.AddComponent<SkinnedModelRenderer>();
-				accSkinned.Model = model;
-				accSkinned.UseAnimGraph = false;
-				accSkinned.BoneMergeTarget = Renderer;
-			}
-			else
-			{
-				var accStatic = accGo.AddComponent<ModelRenderer>();
-				accStatic.Model = model;
-			}
 		}
 	}
 
@@ -229,7 +158,6 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 			_wheels.Add( new WheelState
 			{
 				BoneIndex = bone.Index,
-				BoneName = boneName,
 				RestPos = rest.Position * _scale,
 				RestRot = rot,
 				SpinAxis = axle,
@@ -452,9 +380,11 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 			float latVel = Vector3.Dot( pointVel, wheelRight );
 
 			// 2. Lateral tire grip (reduced on handbrake for drifting).
+			// On 2-wheelers, apply lateral grip at CoM height so cornering doesn't kick the bike into a roll wobble.
 			float grip = _inputHandbrake && !w.Steer ? _def.LateralGrip * 0.25f : _def.LateralGrip;
 			var lateralForce = -wheelRight * (latVel * grip * perWheelMass);
-			_body.ApplyForceAt( contact, lateralForce );
+			var latPos = _def.IsTwoWheeler ? contact + up * 12f : contact;
+			_body.ApplyForceAt( latPos, lateralForce );
 
 			// 3. Drive / braking / rolling drag.
 			if ( _inputHandbrake )
@@ -491,13 +421,21 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 
 		WheelCompressions = compVec;
 
-		// Stabilize 2-wheelers (Chopper / Coil Bike) so they stay upright and lean smoothly into turns.
+		// Stabilize 2-wheelers (Chopper / Coil Bike) with a critically damped roll controller
+		// scaled to the body's actual roll inertia so they stay planted and lean cleanly into turns.
 		if ( _def.IsTwoWheeler )
 		{
-			float desiredLeanDeg = -SteerAngle * Math.Clamp( MathF.Abs( fwdSpeed ) / 320f, 0f, 0.55f );
+			float speedSign = fwdSpeed >= -10f ? 1f : -1f;
+			float leanFrac = Math.Clamp( MathF.Abs( fwdSpeed ) / 380f, 0f, 0.55f );
+			float desiredLeanDeg = -SteerAngle * speedSign * leanFrac;
 			var desiredUp = Rotation.FromAxis( fwd, desiredLeanDeg ) * Vector3.Up;
-			var tiltAxis = Vector3.Cross( up, desiredUp );
-			_body.ApplyTorque( tiltAxis * (mass * 420f) - _body.AngularVelocity * (mass * 45f) );
+
+			float rollErr = MathF.Atan2( Vector3.Dot( Vector3.Cross( up, desiredUp ), fwd ), Vector3.Dot( up, desiredUp ) );
+			float rollVel = Vector3.Dot( _body.AngularVelocity, fwd );
+			float iRoll = MathF.Max( 1000f, _body.InertiaTensor.x );
+			_body.ApplyTorque( fwd * (iRoll * (196f * rollErr - 29f * rollVel)) );
+
+			_body.AngularDamping = grounded > 0 ? 1.6f : 0.6f;
 		}
 		else if ( grounded > 0 )
 		{
@@ -711,6 +649,27 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 		}
 	}
 
+	static void EnsureLoopSfx( BrutalLegendMount mount, ref SoundHandle handle, string bank, string prefix, float volume )
+	{
+		if ( handle.IsValid() )
+			return;
+
+		var key = mount.PickSfxKey( bank, prefix );
+		var file = key is not null ? mount.GetOrLoadSoundByKey( key, loop: true ) : null;
+		if ( file is null )
+			return;
+
+		handle = Sound.PlayFile( file, volume, 1f );
+		if ( handle.IsValid() )
+			handle.SpacialBlend = 1f;
+	}
+
+	static void StopSfx( ref SoundHandle handle )
+	{
+		if ( handle.IsValid() )
+			handle.Stop();
+	}
+
 	void UpdateEngineAudio()
 	{
 		if ( Application.IsHeadless || _def is null )
@@ -729,101 +688,56 @@ public sealed partial class BrutalVehicle : Component, Component.IPressable, Com
 				PlayOneShotSfx( _def.StopBank, _def.StopPrefix, 0.7f );
 		}
 
-		if ( IsEngineOn )
+		if ( !IsEngineOn )
 		{
-			if ( !_engineSound.IsValid() )
-			{
-				var key = mount.PickSfxKey( _def.EngineBank, _def.EngineLoopPrefix );
-				var file = key is not null ? mount.GetOrLoadSoundByKey( key, loop: true ) : null;
-				if ( file is not null )
-				{
-					_engineSound = Sound.PlayFile( file, 0.55f, 1f );
-					if ( _engineSound.IsValid() )
-						_engineSound.SpacialBlend = 1f;
-				}
-			}
+			StopSfx( ref _engineSound );
+			StopSfx( ref _boostSound );
+			StopSfx( ref _squealSound );
+			StopSfx( ref _grinderSound );
+			return;
+		}
 
-			if ( _engineSound.IsValid() )
-			{
-				float speedFrac = Math.Clamp( MathF.Abs( ForwardSpeed ) / MathF.Max( 1f, _def.MaxSpeed ), 0f, 1.5f );
-				_engineSound.Position = WorldPosition + Vector3.Up * 32f;
-				_engineSound.Pitch = 0.85f + speedFrac * 0.65f + ThrottleAmount * 0.18f + (Boosting ? 0.2f : 0f);
-				_engineSound.Volume = 0.45f + speedFrac * 0.25f + ThrottleAmount * 0.2f;
-			}
+		var soundOrigin = WorldPosition + Vector3.Up * 32f;
 
-			if ( Boosting )
-			{
-				if ( !_boostSound.IsValid() )
-				{
-					var bkey = mount.PickSfxKey( _def.BoostBank, _def.BoostLoopPrefix );
-					var bfile = bkey is not null ? mount.GetOrLoadSoundByKey( bkey, loop: true ) : null;
-					if ( bfile is not null )
-					{
-						_boostSound = Sound.PlayFile( bfile, 0.65f, 1f );
-						if ( _boostSound.IsValid() )
-							_boostSound.SpacialBlend = 1f;
-					}
-				}
-				if ( _boostSound.IsValid() )
-					_boostSound.Position = WorldPosition + Vector3.Up * 32f;
-			}
-			else if ( _boostSound.IsValid() )
-			{
-				_boostSound.Stop();
-			}
+		EnsureLoopSfx( mount, ref _engineSound, _def.EngineBank, _def.EngineLoopPrefix, 0.55f );
+		if ( _engineSound.IsValid() )
+		{
+			float speedFrac = Math.Clamp( MathF.Abs( ForwardSpeed ) / MathF.Max( 1f, _def.MaxSpeed ), 0f, 1.5f );
+			_engineSound.Position = soundOrigin;
+			_engineSound.Pitch = 0.85f + speedFrac * 0.65f + ThrottleAmount * 0.18f + (Boosting ? 0.2f : 0f);
+			_engineSound.Volume = 0.45f + speedFrac * 0.25f + ThrottleAmount * 0.2f;
+		}
 
-			bool squealing = Handbraking && MathF.Abs( ForwardSpeed ) > 160f;
-			if ( squealing )
-			{
-				if ( !_squealSound.IsValid() )
-				{
-					var skey = mount.PickSfxKey( "Vehicles_Common_RSX", "Vehicle_TireSqueal" );
-					var sfile = skey is not null ? mount.GetOrLoadSoundByKey( skey, loop: true ) : null;
-					if ( sfile is not null )
-					{
-						_squealSound = Sound.PlayFile( sfile, 0.55f, 1f );
-						if ( _squealSound.IsValid() )
-							_squealSound.SpacialBlend = 1f;
-					}
-				}
-				if ( _squealSound.IsValid() )
-					_squealSound.Position = WorldPosition + Vector3.Up * 16f;
-			}
-			else if ( _squealSound.IsValid() )
-			{
-				_squealSound.Stop();
-			}
-
-			if ( _grinderBone >= 0 )
-			{
-				if ( !_grinderSound.IsValid() )
-				{
-					var gkey = mount.PickSfxKey( "A11_Stage", "A11_Stage_rollerspikes" );
-					var gfile = gkey is not null ? mount.GetOrLoadSoundByKey( gkey, loop: true ) : null;
-					if ( gfile is not null )
-					{
-						_grinderSound = Sound.PlayFile( gfile, 0.55f, 1f );
-						if ( _grinderSound.IsValid() )
-							_grinderSound.SpacialBlend = 1f;
-					}
-				}
-				if ( _grinderSound.IsValid() )
-				{
-					_grinderSound.Position = WorldTransform.PointToWorld( _grinderRestPos );
-					_grinderSound.Pitch = 0.9f + ThrottleAmount * 0.25f + (Boosting ? 0.2f : 0f);
-				}
-			}
+		if ( Boosting )
+		{
+			EnsureLoopSfx( mount, ref _boostSound, _def.BoostBank, _def.BoostLoopPrefix, 0.65f );
+			if ( _boostSound.IsValid() )
+				_boostSound.Position = soundOrigin;
 		}
 		else
 		{
-			if ( _engineSound.IsValid() )
-				_engineSound.Stop();
-			if ( _boostSound.IsValid() )
-				_boostSound.Stop();
+			StopSfx( ref _boostSound );
+		}
+
+		if ( Handbraking && MathF.Abs( ForwardSpeed ) > 160f )
+		{
+			EnsureLoopSfx( mount, ref _squealSound, "Vehicles_Common_RSX", "Vehicle_TireSqueal", 0.55f );
 			if ( _squealSound.IsValid() )
-				_squealSound.Stop();
+				_squealSound.Position = WorldPosition + Vector3.Up * 16f;
+		}
+		else
+		{
+			StopSfx( ref _squealSound );
+		}
+
+		if ( _grinderBone >= 0 )
+		{
+			EnsureLoopSfx( mount, ref _grinderSound, "A11_Stage", "A11_Stage_rollerspikes", 0.55f );
 			if ( _grinderSound.IsValid() )
-				_grinderSound.Stop();
+			{
+				_grinderSound.Position = WorldTransform.PointToWorld( _grinderRestPos );
+				_grinderSound.Pitch = 0.9f + ThrottleAmount * 0.25f + (Boosting ? 0.2f : 0f);
+			}
 		}
 	}
 

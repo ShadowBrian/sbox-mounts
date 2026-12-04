@@ -147,9 +147,11 @@ public sealed partial class BrutalVehicle
 
 			// Citizen hand_L has palm-down at Roll ~180°; hand_R is mirrored (palm-down at Roll ~0°).
 			// Pitch wrists slightly upward on high handlebars so forearms stay straight instead of drooping.
+			// On handlebar bikes/trikes, twisting the throttle rolls the right wrist back toward the rider.
 			float wristPitch = handOffset.z > 48f ? -25f : 10f;
+			float throttleTwist = _handlebarBone >= 0 ? -Math.Clamp( ThrottleAmount, 0f, 1f ) * 28f : 0f;
 			var leftRot = barRot * new Angles( wristPitch, -12f, 180f ).ToRotation();
-			var rightRot = barRot * new Angles( wristPitch, 12f, 0f ).ToRotation();
+			var rightRot = barRot * new Angles( wristPitch + throttleTwist, 12f, 0f ).ToRotation();
 
 			leftWorld = new global::Transform( leftPos, leftRot );
 			rightWorld = new global::Transform( rightPos, rightRot );
@@ -176,11 +178,12 @@ public sealed partial class BrutalVehicle
 			? _def.FootHalfWidth
 			: (bike ? 13f : 6.8f)) * _scale;
 
-		// Citizen ankle_L / ankle_R rest with Roll ~+90° and Pitch ~+30° for flat soles pointing forward.
+		// Citizen ankle_L / ankle_R rest with Roll ~+90° and Pitch ~+28° for flat soles pointing forward.
+		// Handlebar vehicles (bikes/trikes) keep both feet planted on footpegs; cars press the gas pedal.
 		var leftPos = seatTx.PointToWorld( footCenter + new Vector3( 0f, footSide, 0f ) );
 		var leftRot = WorldRotation * new Angles( 28f, 0f, 90f ).ToRotation();
 
-		float pedalPress = Math.Clamp( ThrottleAmount, 0f, 1f );
+		float pedalPress = _handlebarBone >= 0 ? 0f : Math.Clamp( ThrottleAmount, 0f, 1f );
 		var rightBasePos = seatTx.PointToWorld( footCenter + new Vector3( pedalPress * 1.6f, -footSide, -pedalPress * 0.8f ) );
 		var rightRot = WorldRotation * new Angles( 28f + pedalPress * 22f, 0f, 90f ).ToRotation();
 

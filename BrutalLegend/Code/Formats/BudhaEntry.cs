@@ -13,20 +13,13 @@ public sealed class BudhaEntry
 	/// <summary>File-type name: "Texture", "Mesh", "Material", ...</summary>
 	public string TypeName { get; set; }
 
-	/// <summary>True if the uncompressed payload begins with a 4-byte length prefix.</summary>
-	public bool HasSizeHeader { get; set; }
-
 	internal long Offset { get; set; }
 	internal int Size { get; set; }
-	internal int ContentSize { get; set; }
-	internal int CompressFlag { get; set; }
 
 	public bool Compressed { get; set; }
 
 	/// <summary>Extract this file's decoded content bytes.</summary>
 	public byte[] GetData() => Archive.ExtractFileData( this );
-
-	public MemoryStream GetDataStream() => new( GetData() );
 
 	/// <summary>
 	/// If <paramref name="path"/> names an LOD variant (<c>..._lod1</c>..<c>..._lod7</c>), returns its base path.

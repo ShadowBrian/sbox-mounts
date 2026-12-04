@@ -162,31 +162,27 @@ public sealed partial class BrutalLegendMount
 	/// </summary>
 	internal string PickSfxKey( string bankName, params string[] prefixes )
 	{
-		if ( string.IsNullOrEmpty( bankName ) || !_sfxByBank.TryGetValue( bankName, out var list ) || list.Count == 0 )
+		if ( string.IsNullOrEmpty( bankName ) || prefixes is not { Length: > 0 }
+			|| !_sfxByBank.TryGetValue( bankName, out var list ) || list.Count == 0 )
 			return null;
 
-		List<Fsb4Sample> matches = null;
-		if ( prefixes is { Length: > 0 } )
+		var matches = new List<Fsb4Sample>();
+		foreach ( var s in list )
 		{
-			matches = [];
-			foreach ( var s in list )
+			foreach ( var p in prefixes )
 			{
-				foreach ( var p in prefixes )
+				if ( s.Name.StartsWith( p, StringComparison.OrdinalIgnoreCase ) )
 				{
-					if ( s.Name.StartsWith( p, StringComparison.OrdinalIgnoreCase ) )
-					{
-						matches.Add( s );
-						break;
-					}
+					matches.Add( s );
+					break;
 				}
 			}
 		}
 
-		var pool = (matches is { Count: > 0 }) ? matches : null;
-		if ( pool is null )
+		if ( matches.Count == 0 )
 			return null;
 
-		var pick = pool[Game.Random.Int( 0, pool.Count - 1 )];
+		var pick = matches[Game.Random.Int( 0, matches.Count - 1 )];
 		return $"sfx:{bankName}/{pick.Name}";
 	}
 

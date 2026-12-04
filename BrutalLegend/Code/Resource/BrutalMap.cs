@@ -20,12 +20,6 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 	const float HeightQuantization = 65535f;
 	const long MaxMergedVertices = 700_000;
 
-	static readonly string[] MeshPathPrefixes =
-	[
-		"environments/", "buildings/", "characters/", "vehicles/", "props/",
-		"dlc/", "dlc1/", "dlc2/", "effects/", "particles/", "rendering/"
-	];
-
 	sealed class Tile
 	{
 		public Vector3 Center;
@@ -86,16 +80,11 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 		int step = 8;
 		int side = HeightfieldSize / step + 1;
 
-		while ( step < 64 )
+		while ( step < 64 && (long)tiles.Count * side * side > MaxMergedVertices )
 		{
-			side = HeightfieldSize / step + 1;
-			long estimate = (long)tiles.Count * side * side;
-			if ( estimate <= MaxMergedVertices )
-				break;
 			step *= 2;
+			side = HeightfieldSize / step + 1;
 		}
-
-		side = HeightfieldSize / step + 1;
 
 		// Average shared tile edge heights so the merged mesh has no visible cracks.
 		var edgeHeights = new Dictionary<(int x, int z), (float sum, int count)>();
@@ -593,13 +582,8 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 					break;
 				}
 
-				var meshPath = Encoding.ASCII.GetString( data, q, pathLen ).TrimEnd( '\0' ).Replace( '\\', '/' );
+				var meshPath = BrutalLegendMount.NormalizeMeshPath( Encoding.ASCII.GetString( data, q, pathLen ).TrimEnd( '\0' ) );
 				q += pathLen + 4;
-
-				if ( meshPath.EndsWith( ".mesh", StringComparison.OrdinalIgnoreCase ) )
-					meshPath = meshPath[..^5];
-				else if ( meshPath.EndsWith( ".dae", StringComparison.OrdinalIgnoreCase ) )
-					meshPath = meshPath[..^4];
 
 				if ( Host.GetFile( meshPath, "Mesh" ) is not null )
 					TryAddPlacement( meshPath, position, rotation, scale, baseOffset, mapCenter, clipBounds, seen, placements );
@@ -674,12 +658,7 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 					int semi = body.IndexOf( ';', at + 1 );
 					if ( semi > at && semi - at <= 256 )
 					{
-						var candidate = body[(at + 1)..semi].Trim().Replace( '\\', '/' );
-						if ( candidate.EndsWith( ".dae", StringComparison.OrdinalIgnoreCase ) )
-							candidate = candidate[..^4];
-						else if ( candidate.EndsWith( ".mesh", StringComparison.OrdinalIgnoreCase ) )
-							candidate = candidate[..^5];
-
+						var candidate = BrutalLegendMount.NormalizeMeshPath( body[(at + 1)..semi] );
 						if ( Host.GetFile( candidate, "Mesh" ) is not null )
 							meshPath = candidate;
 					}
@@ -734,22 +713,10 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 		scale = scale <= 0.0001f ? 1f : Math.Clamp( scale, 0.01f, 100f );
 
 		var worldPos = BrutalLegendMount.ConvertPos( new Vector3( wx - mapCenter.x, wy, wz - mapCenter.z ) );
-		var worldRot = BrutalLegendMount.ConvertWorldRotation( new Rotation( rotation.x, rotation.y, rotation.z, rotation.w ).Normal );
+		var worldRot = BrutalLegendMount.ConvertWorldRotation( rotation.Normal );
 
 		placements.Add( new ObjectPlacement( meshPath, worldPos, worldRot, scale ) );
 		return true;
-	}
-
-	static bool IsMeshPath( string path )
-	{
-		if ( string.IsNullOrWhiteSpace( path ) || path.Length < 4 || path.Contains( '\0' ) )
-			return false;
-
-		foreach ( var prefix in MeshPathPrefixes )
-			if ( path.StartsWith( prefix, StringComparison.OrdinalIgnoreCase ) )
-				return true;
-
-		return false;
 	}
 
 	static Vector3 ReadVec3( byte[] data, int offset ) => new(
@@ -1028,15 +995,7 @@ public sealed class BrutalMap( BudhaEntry entry, TileRegion? region = null ) : S
 		try
 		{
 			var text = Encoding.ASCII.GetString( matEntry.GetData() );
-			var textureRef = Field( text, "DiffuseTexture" );
-			if ( string.IsNullOrWhiteSpace( textureRef ) || textureRef == "@" )
-				return null;
-
-			var textureEntry = Host.GetFile( textureRef.TrimStart( '@' ), "Texture" );
-			if ( textureEntry is null )
-				return null;
-
-			return BrutalTexture.BuildTexture( textureEntry );
+			return Host.GetOrLoadTexture( BrutalMaterial.ParseRef( text, "DiffuseTexture" ) );
 		}
 		catch ( Exception e )
 		{

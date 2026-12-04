@@ -70,8 +70,8 @@ public static class DdsDecoder
 				}
 				else
 				{
-					if ( variant == 2 ) DecodeExplicitAlpha( block, 0, px );
-					else DecodeInterpAlpha( block, 0, px );
+					if ( variant == 2 ) DecodeExplicitAlpha( block, px );
+					else DecodeInterpAlpha( block, px );
 					DecodeColorBlock( block, 8, px, false );
 				}
 
@@ -137,18 +137,18 @@ public static class DdsDecoder
 		}
 	}
 
-	static void DecodeExplicitAlpha( byte[] b, int o, byte[] px )
+	static void DecodeExplicitAlpha( byte[] b, byte[] px )
 	{
 		for ( int i = 0; i < 16; i++ )
 		{
-			int nibble = (b[o + i / 2] >> ((i % 2) * 4)) & 0xF;
+			int nibble = (b[i / 2] >> ((i % 2) * 4)) & 0xF;
 			px[i * 4 + 3] = (byte)(nibble * 17);
 		}
 	}
 
-	static void DecodeInterpAlpha( byte[] b, int o, byte[] px )
+	static void DecodeInterpAlpha( byte[] b, byte[] px )
 	{
-		byte a0 = b[o], a1 = b[o + 1];
+		byte a0 = b[0], a1 = b[1];
 		Span<byte> a = stackalloc byte[8];
 		a[0] = a0;
 		a[1] = a1;
@@ -164,7 +164,7 @@ public static class DdsDecoder
 		}
 
 		ulong bits = 0;
-		for ( int i = 0; i < 6; i++ ) bits |= (ulong)b[o + 2 + i] << (8 * i);
+		for ( int i = 0; i < 6; i++ ) bits |= (ulong)b[2 + i] << (8 * i);
 		for ( int i = 0; i < 16; i++ )
 			px[i * 4 + 3] = a[(int)((bits >> (3 * i)) & 7)];
 	}

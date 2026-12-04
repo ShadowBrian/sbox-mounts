@@ -9,7 +9,6 @@ public sealed class Fsb4Sample
 	public string Name;
 	public long DataOffset;
 	public int LengthBytes;
-	public int LengthSamples;
 	public int SampleRate;
 	public int Channels;
 	public uint Mode;
@@ -156,7 +155,6 @@ public sealed class Fsb4Archive : IDisposable
 				Name = name,
 				DataOffset = dataOffset,
 				LengthBytes = lenBytes,
-				LengthSamples = lenSamples,
 				SampleRate = freq,
 				Channels = channels,
 				Mode = smode

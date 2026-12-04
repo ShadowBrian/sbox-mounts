@@ -12,11 +12,7 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 {
 	static readonly char[] AnySemiBrace = [ ';', '}', ']' ];
 
-	protected override object Load()
-	{
-		return Host.GetOrLoadMaterial( entry.FullPath )
-			?? BuildMaterial( Host, entry.FullPath, entry );
-	}
+	protected override object Load() => Host.GetOrLoadMaterial( entry.FullPath );
 
 	internal static Material BuildMaterial( BrutalLegendMount host, string matName, BudhaEntry matEntry )
 	{
@@ -94,7 +90,7 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 			}
 			// 2. Hair materials (RenderHair in Buddha engine).
 			else if ( shaderName.Equals( "RenderHair", StringComparison.OrdinalIgnoreCase )
-				|| matLower.Contains( "hair" ) || matLower.Contains( "hairsheet" ) )
+				|| matLower.Contains( "hair" ) )
 			{
 				shaderPath = "shaders/brutal_hair.shader";
 				gloss = null;
@@ -134,7 +130,6 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 			{
 				bool isNamedMetal = matLower.Contains( "chrome" )
 					|| matLower.Contains( "metal" )
-					|| matLower.Contains( "axemetal" )
 					|| matLower.Contains( "buckle" )
 					|| matLower.Contains( "zipper" )
 					|| matLower.Contains( "button" )
@@ -204,7 +199,6 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 		if ( shaderPath == "shaders/brutal_hair.shader" )
 		{
 			material.Set( "g_vHairColor", hairColor );
-			material.Set( "g_flAlphaTest", alphaTest );
 			material.Set( "g_tRamp", hairRamp ?? Texture.White );
 		}
 		return material;
@@ -218,12 +212,9 @@ public sealed class BrutalMaterial( BudhaEntry entry ) : ResourceLoader<BrutalLe
 		try
 		{
 			var d = e.GetData();
-			for ( int i = 0; i + 128 <= d.Length; i++ )
-			{
-				if ( d[i] == 0x44 && d[i + 1] == 0x44 && d[i + 2] == 0x53 && d[i + 3] == 0x20 )
-					return d[i + 84] == (byte)'D' && d[i + 85] == (byte)'X'
-						&& d[i + 86] == (byte)'T' && d[i + 87] == (byte)'5';
-			}
+			int i = d.AsSpan().IndexOf( "DDS "u8 );
+			if ( i >= 0 && i + 128 <= d.Length )
+				return d.AsSpan( i + 84, 4 ).SequenceEqual( "DXT5"u8 );
 		}
 		catch { }
 		return false;
