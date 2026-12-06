@@ -73,10 +73,15 @@ internal static class GraniteTexture
 		return BuildDdsFile( blocksX * 4, blocksY * 4, payload );
 	}
 
-	/// <summary>The atlas tile rectangle a GTex occupies, from the level-0 tiles its page file owns.</summary>
+	/// <summary>
+	/// The atlas tile rectangle a GTex occupies, from the main connected cluster of level-0 tiles
+	/// its page file owns. Granite deduplicates identical constant tiles across the atlas, so a page
+	/// file can occasionally reference a few stray coordinates belonging to another texture; taking
+	/// the largest connected component discards those outliers instead of stretching the bounding box.
+	/// </summary>
 	static (int MinX, int MinY, int MaxX, int MaxY) FindRect( GraniteTileSet set, int pageIndex )
 	{
-		int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+		var tiles = new HashSet<(int X, int Y)>();
 
 		for ( var i = 0; i < set.FlatTileCount; i++ )
 		{
@@ -88,13 +93,61 @@ internal static class GraniteTexture
 			if ( packed.Level != 0 )
 				continue;
 
-			minX = Math.Min( minX, (int)packed.X );
-			minY = Math.Min( minY, (int)packed.Y );
-			maxX = Math.Max( maxX, (int)packed.X );
-			maxY = Math.Max( maxY, (int)packed.Y );
+			tiles.Add( ((int)packed.X, (int)packed.Y) );
 		}
 
-		return (minX, minY, maxX, maxY);
+		if ( tiles.Count == 0 )
+			return (int.MaxValue, int.MaxValue, int.MinValue, int.MinValue);
+
+		var visited = new HashSet<(int X, int Y)>();
+		var queue = new Queue<(int X, int Y)>();
+		int bestCount = 0;
+		int bestMinX = int.MaxValue, bestMinY = int.MaxValue, bestMaxX = int.MinValue, bestMaxY = int.MinValue;
+
+		foreach ( var start in tiles )
+		{
+			if ( !visited.Add( start ) )
+				continue;
+
+			queue.Enqueue( start );
+			int count = 0;
+			int minX = start.X, minY = start.Y, maxX = start.X, maxY = start.Y;
+
+			while ( queue.Count > 0 )
+			{
+				var (cx, cy) = queue.Dequeue();
+				count++;
+				if ( cx < minX ) minX = cx;
+				if ( cy < minY ) minY = cy;
+				if ( cx > maxX ) maxX = cx;
+				if ( cy > maxY ) maxY = cy;
+
+				// 2-tile neighborhood bridges isolated single-tile constant gaps inside the same texture.
+				for ( var dy = -2; dy <= 2; dy++ )
+				{
+					for ( var dx = -2; dx <= 2; dx++ )
+					{
+						if ( dx == 0 && dy == 0 )
+							continue;
+
+						var next = (cx + dx, cy + dy);
+						if ( tiles.Contains( next ) && visited.Add( next ) )
+							queue.Enqueue( next );
+					}
+				}
+			}
+
+			if ( count > bestCount )
+			{
+				bestCount = count;
+				bestMinX = minX;
+				bestMinY = minY;
+				bestMaxX = maxX;
+				bestMaxY = maxY;
+			}
+		}
+
+		return (bestMinX, bestMinY, bestMaxX, bestMaxY);
 	}
 
 	static byte[] BuildDdsFile( int width, int height, byte[] payload )

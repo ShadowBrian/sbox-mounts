@@ -36,6 +36,7 @@ public partial class GameMount : BaseGameMount
 	Dictionary<string, Dictionary<string, string>> _templateTextures = new( StringComparer.OrdinalIgnoreCase );
 	object _contentBankLock = new();
 	ContentBank _contentBank;
+	Texture _skinDiffuseWarp;
 
 	protected override void Initialize( InitializeContext context )
 	{
@@ -553,6 +554,14 @@ public partial class GameMount : BaseGameMount
 				return BuildEyeMaterial( def, matName, regionPath, partsPath, FindTex2D( true, "IrisNormal", "normalmap", "NormalMap" ) );
 		}
 
+		// Route BG3 CHAR_Hair / beard materials to the dedicated hair shader (ID/Depth/Root/Alpha MSKA + Tint dyeing).
+		if ( def.ShaderFile is not null && def.ShaderFile.Contains( "CHAR_Hair", StringComparison.OrdinalIgnoreCase ) )
+		{
+			var mskaPath = FindTex2D( true, "ID_Depth_Root_Alpha_MSKA", "IDMsk" );
+			var hairNormalPath = FindTex2D( true, "normalmap", "NormalMap", "NM_Map" );
+			return BuildHairMaterial( def, matName, mskaPath, hairNormalPath );
+		}
+
 		Texture color = null, normal = null, physical = null, emissive = null;
 		var normalInAlpha = false;
 
@@ -615,13 +624,17 @@ public partial class GameMount : BaseGameMount
 			{
 				var cleaPath = FindTex2D( false, "CLEA", "Clea" );
 				var cleaTex = cleaPath is not null ? LoadTexture( cleaPath ) : color;
-				return BuildSkinMaterial( def, matName, hmvyTex, cleaTex, normal, normalInAlpha );
+				var detailPath = FindTex2D( true, "DetailNormalMap" );
+				var detailTex = detailPath is not null ? LoadTexture( detailPath ) : null;
+				return BuildSkinMaterial( def, matName, hmvyTex, cleaTex, normal, normalInAlpha, detailTex, detailPath is not null && TextureHasAlpha( detailPath ) );
 			}
 		}
 		else if ( color is null && FindTex2D( false, "HMVY" ) is { } hmvyPath && LoadTexture( hmvyPath ) is { } hmvyTex )
 		{
 			var cleaPath = FindTex2D( false, "CLEA", "Clea" );
-			return BuildSkinMaterial( def, matName, hmvyTex, cleaPath is not null ? LoadTexture( cleaPath ) : null, normal, normalInAlpha );
+			var detailPath = FindTex2D( true, "DetailNormalMap" );
+			var detailTex = detailPath is not null ? LoadTexture( detailPath ) : null;
+			return BuildSkinMaterial( def, matName, hmvyTex, cleaPath is not null ? LoadTexture( cleaPath ) : null, normal, normalInAlpha, detailTex, detailPath is not null && TextureHasAlpha( detailPath ) );
 		}
 
 		// Determine whether this material is a double-sided alpha-cutout surface (fur, feathers, hair, foliage, lashes).
@@ -786,35 +799,90 @@ public partial class GameMount : BaseGameMount
 		return material;
 	}
 
-	static Material BuildSkinMaterial( ContentBank.MaterialDef def, string matName, Texture hmvyTex, Texture cleaTex, Texture normalTex, bool normalInAlpha )
+	Material BuildHairMaterial( ContentBank.MaterialDef def, string matName, string mskaPath, string normalPath )
+	{
+		var material = Material.Create( $"bg3/{matName}.vmat", "shaders/bg3_hair.shader" );
+
+		if ( mskaPath is not null && LoadTexture( mskaPath ) is { } mskaTex )
+		{
+			material.Set( "Mska", mskaTex );
+			material.Set( "HasMska", true );
+		}
+
+		if ( normalPath is not null && LoadTexture( normalPath ) is { } normalTex )
+		{
+			material.Set( "Normal", normalTex );
+			material.Set( "HasNormal", true );
+			material.Set( "NormalInAlpha", TextureHasAlpha( normalPath ) );
+		}
+
+		var hairColor = TryGetVector( def, out var hc, "Hair_Color", "Beard_Color", "Hair_Scalp_Color", "HairColor" ) && hc.LengthSquared > 0.0001f
+			? hc
+			: new Vector3( 0.18f, 0.12f, 0.08f );
+		material.Set( "HairColor", hairColor );
+
+		if ( TryGetVector( def, out var hi, "Highlight_Color", "Beard_Highlight_Color" ) && hi.LengthSquared > 0.0001f )
+			material.Set( "HighlightColor", hi );
+
+		if ( def.Scalars.TryGetValue( "Highlight_Intensity", out var hiInt ) )
+			material.Set( "HighlightIntensity", hiInt );
+		if ( def.Scalars.TryGetValue( "IDContrast", out var idc ) && idc > 0 )
+			material.Set( "IdContrast", idc );
+		if ( def.Scalars.TryGetValue( "ColorDepthContrast", out var cdc ) && cdc > 0 )
+			material.Set( "DepthContrast", cdc );
+		if ( def.Scalars.TryGetValue( "Roughness", out var r ) && r > 0 )
+			material.Set( "HairRoughness", r );
+
+		return material;
+	}
+
+	Material BuildSkinMaterial( ContentBank.MaterialDef def, string matName, Texture hmvyTex, Texture cleaTex, Texture normalTex, bool normalInAlpha, Texture detailNormalTex, bool detailNormalInAlpha )
 	{
 		var material = Material.Create( $"bg3/{matName}.vmat", "shaders/bg3_skin.shader" );
 
-		material.Set( "g_tHmvy", hmvyTex );
-		material.Set( "g_bHasHmvy", true );
+		_skinDiffuseWarp ??= Texture.Load( "materials/default/default_skin_diffusewarp.tga" );
+		if ( _skinDiffuseWarp is not null )
+			material.Set( "DiffuseFalloff", _skinDiffuseWarp );
+
+		material.Set( "Hmvy", hmvyTex );
+		material.Set( "HasHmvy", true );
 
 		if ( cleaTex is not null )
 		{
-			material.Set( "g_tClea", cleaTex );
-			material.Set( "g_bHasClea", true );
+			material.Set( "Clea", cleaTex );
+			material.Set( "HasClea", true );
 		}
 
 		if ( normalTex is not null )
 		{
-			material.Set( "g_tNormal", normalTex );
-			material.Set( "g_bHasNormal", true );
-			material.Set( "g_bNormalInAlpha", normalInAlpha );
+			material.Set( "Normal", normalTex );
+			material.Set( "HasNormal", true );
+			material.Set( "NormalInAlpha", normalInAlpha );
 		}
 
-		material.Set( "g_vMelaninColor", def.Vectors.TryGetValue( "MelaninColor", out var melanin ) ? melanin : new Vector3( 0.05f, 0.02f, 0.01f ) );
-		material.Set( "g_vHemoglobinColor", def.Vectors.TryGetValue( "HemoglobinColor", out var hemo ) ? hemo : new Vector3( 0.65f, 0.01f, 0.01f ) );
-		material.Set( "g_vVeinColor", def.Vectors.TryGetValue( "VeinColor", out var vein ) ? vein : new Vector3( 0.00f, 0.27f, 0.59f ) );
-		material.Set( "g_vYellowingColor", def.Vectors.TryGetValue( "YellowingColor", out var yellow ) ? yellow : new Vector3( 1.00f, 0.80f, 0.19f ) );
+		if ( detailNormalTex is not null )
+		{
+			material.Set( "DetailNormal", detailNormalTex );
+			material.Set( "HasDetailNormal", true );
+			material.Set( "DetailNormalInAlpha", detailNormalInAlpha );
+			var tiling = def.Scalars.TryGetValue( "DetailNormalTiling", out var t ) && t > 0.1f ? t : 15f;
+			material.Set( "DetailNormalTiling", tiling );
+		}
 
-		material.Set( "g_flMelaninAmount", def.Scalars.TryGetValue( "MelaninAmount", out var melAmt ) ? melAmt : 0.25f );
-		material.Set( "g_flHemoglobinAmount", def.Scalars.TryGetValue( "HemoglobinAmount", out var hemoAmt ) ? hemoAmt : 0.70f );
-		material.Set( "g_flVeinAmount", def.Scalars.TryGetValue( "VeinAmount", out var veinAmt ) ? veinAmt : 0.45f );
-		material.Set( "g_flYellowingAmount", def.Scalars.TryGetValue( "YellowingAmount", out var yelAmt ) ? yelAmt : 0.25f );
+		material.Set( "MelaninColor", def.Vectors.TryGetValue( "MelaninColor", out var melanin ) ? melanin : new Vector3( 0.05f, 0.02f, 0.01f ) );
+		material.Set( "HemoglobinColor", def.Vectors.TryGetValue( "HemoglobinColor", out var hemo ) ? hemo : new Vector3( 0.65f, 0.01f, 0.01f ) );
+		material.Set( "VeinColor", def.Vectors.TryGetValue( "VeinColor", out var vein ) ? vein : new Vector3( 0.00f, 0.27f, 0.59f ) );
+		material.Set( "YellowingColor", def.Vectors.TryGetValue( "YellowingColor", out var yellow ) ? yellow : new Vector3( 1.00f, 0.80f, 0.19f ) );
+		material.Set( "EyebrowColor", def.Vectors.TryGetValue( "Eyebrow_Color", out var brow ) ? brow : new Vector3( 0.05f, 0.03f, 0.02f ) );
+		material.Set( "LipsColor", def.Vectors.TryGetValue( "Lips_Makeup_Color", out var lips ) ? lips : new Vector3( 0.55f, 0.18f, 0.16f ) );
+
+		material.Set( "MelaninAmount", def.Scalars.TryGetValue( "MelaninAmount", out var melAmt ) ? melAmt : 0.30f );
+		material.Set( "MelaninRemovalAmount", def.Scalars.TryGetValue( "MelaninRemovalAmount", out var melRem ) ? melRem : 0.0f );
+		material.Set( "MelaninDarkThreshold", def.Scalars.TryGetValue( "MelaninDarkThreshold", out var melThr ) ? melThr : 0.90f );
+		material.Set( "MelaninDarkMultiplier", def.Scalars.TryGetValue( "MelaninDarkMultiplier", out var melMul ) ? melMul : 2.0f );
+		material.Set( "HemoglobinAmount", def.Scalars.TryGetValue( "HemoglobinAmount", out var hemoAmt ) ? hemoAmt : 0.75f );
+		material.Set( "VeinAmount", def.Scalars.TryGetValue( "VeinAmount", out var veinAmt ) ? veinAmt : 0.50f );
+		material.Set( "YellowingAmount", def.Scalars.TryGetValue( "YellowingAmount", out var yelAmt ) ? yelAmt : 0.25f );
 
 		return material;
 	}

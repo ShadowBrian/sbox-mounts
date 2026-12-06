@@ -196,7 +196,8 @@ internal static class Gr2Model
 		foreach ( var (mesh, meshName, _, index) in lodMeshes )
 		{
 			var material = resolveMaterial( meshName, index ) ?? CreateMaterial( name );
-			if ( lodMeshes.Count > 1 && material.Name.Contains( "Engine_Default_Mesh_Lit_Opaque", StringComparison.OrdinalIgnoreCase ) )
+			if ( lodMeshes.Count > 1 && ( material.Name.Contains( "Engine_Default_Mesh_Lit_Opaque", StringComparison.OrdinalIgnoreCase )
+				|| material.Name.Contains( "SHARED_InvisibleMat", StringComparison.OrdinalIgnoreCase ) ) )
 				continue;
 
 			if ( AddMesh( file, builder, meshes.Children, vertexDatas.Children, topologies.Children, mesh, string.IsNullOrEmpty( meshName ) ? name : meshName, material, skeleton, boneBounds, out var meshBounds ) )
@@ -265,7 +266,8 @@ internal static class Gr2Model
 			return false;
 
 		var boneMap = ReadBoneMap( file, meshType, mesh, skeleton.NameToIndex );
-		var vertices = ReadVertices( file, vertexDataType, vertexData, boneMap );
+		var captureBodyCuts = name.Contains( "_NKD_Body", StringComparison.OrdinalIgnoreCase );
+		var vertices = ReadVertices( file, vertexDataType, vertexData, boneMap, captureBodyCuts, out var vertCutMask );
 		if ( vertices.Count == 0 )
 			return false;
 
@@ -294,11 +296,112 @@ internal static class Gr2Model
 			}
 		}
 
+		if ( vertCutMask is not null && TryAddBodyGroupMeshes( builder, name, material, data, indices, vertCutMask ) )
+			return true;
+
 		var result = new Mesh( name, material, MeshPrimitiveType.Triangles );
 		result.CreateVertexBuffer( data.Length, data );
 		result.CreateIndexBuffer( indices.Count, indices );
 		result.Bounds = bounds;
 		builder.AddMesh( result );
+
+		return true;
+	}
+
+	/// <summary>
+	/// Splits a BG3 humanoid body mesh into native s&amp;box bodygroups using Larian's <c>DiffuseColor0.G</c>
+	/// vertex-cut region IDs so covered torso/arms/legs/feet can be hidden cleanly via <c>SetBodyGroup</c>
+	/// (choice 0 = visible, choice 1 = hidden) without shader discard or armor clipping.
+	/// </summary>
+	static bool TryAddBodyGroupMeshes( ModelBuilder builder, string baseName, Material material, Bg3Vertex[] data, List<int> indices, byte[] vertCutMask )
+	{
+		static string MapBodyGroup( byte g )
+		{
+			if ( Math.Abs( g - 50 ) <= 4 ) return "Torso";
+			if ( Math.Abs( g - 30 ) <= 4 ) return "Shoulders";
+			if ( Math.Abs( g - 65 ) <= 4 ) return "UpperArms";
+			if ( Math.Abs( g - 80 ) <= 4 || Math.Abs( g - 58 ) <= 4 ) return "Forearms";
+			if ( Math.Abs( g - 95 ) <= 4 ) return "Hands";
+			if ( Math.Abs( g - 185 ) <= 6 ) return "Legs";
+			if ( Math.Abs( g - 15 ) <= 4 || Math.Abs( g - 36 ) <= 4 ) return "Calves";
+			if ( Math.Abs( g - 150 ) <= 6 ) return "Feet";
+			return null; // Neck (110/130) and unmasked base geometry stay always visible.
+		}
+
+		var baseTris = new List<int>();
+		var groupTris = new Dictionary<string, List<int>>( StringComparer.Ordinal );
+
+		for ( var i = 0; i + 2 < indices.Count; i += 3 )
+		{
+			int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+			var g0 = MapBodyGroup( vertCutMask[i0] );
+			var g1 = MapBodyGroup( vertCutMask[i1] );
+			var g2 = MapBodyGroup( vertCutMask[i2] );
+
+			// Majority vote among hideable groups, falling back to any hideable vertex so seam triangles hide cleanly under armor.
+			string group = null;
+			if ( g0 is not null && ( g0 == g1 || g0 == g2 ) ) group = g0;
+			else if ( g1 is not null && g1 == g2 ) group = g1;
+			else group = g0 ?? g1 ?? g2;
+
+			if ( group is null )
+			{
+				baseTris.Add( i0 );
+				baseTris.Add( i1 );
+				baseTris.Add( i2 );
+			}
+			else
+			{
+				if ( !groupTris.TryGetValue( group, out var list ) )
+					groupTris[group] = list = [];
+				list.Add( i0 );
+				list.Add( i1 );
+				list.Add( i2 );
+			}
+		}
+
+		// Only emit bodygroups if the mesh actually contains multiple distinct BG3 cut regions.
+		if ( groupTris.Count < 2 )
+			return false;
+
+		static Mesh BuildSubMesh( string meshName, Material mat, Bg3Vertex[] allVerts, List<int> triIndices )
+		{
+			var remap = new Dictionary<int, int>( triIndices.Count / 2 );
+			var subVerts = new List<Bg3Vertex>( triIndices.Count / 2 );
+			var subIndices = new List<int>( triIndices.Count );
+
+			for ( var i = 0; i < triIndices.Count; i++ )
+			{
+				var orig = triIndices[i];
+				if ( !remap.TryGetValue( orig, out var idx ) )
+				{
+					idx = subVerts.Count;
+					remap[orig] = idx;
+					subVerts.Add( allVerts[orig] );
+				}
+				subIndices.Add( idx );
+			}
+
+			var subArr = subVerts.ToArray();
+			var subMesh = new Mesh( meshName, mat, MeshPrimitiveType.Triangles );
+			subMesh.CreateVertexBuffer( subArr.Length, subArr );
+			subMesh.CreateIndexBuffer( subIndices.Count, subIndices );
+			subMesh.Bounds = BBox.FromPoints( subArr.Select( v => v.Position ).ToArray() );
+			return subMesh;
+		}
+
+		if ( baseTris.Count >= 3 )
+			builder.AddMesh( BuildSubMesh( $"{baseName}_Neck", material, data, baseTris ), "Neck", 0 );
+
+		string[] orderedGroups = ["Torso", "Shoulders", "UpperArms", "Forearms", "Hands", "Legs", "Calves", "Feet"];
+		foreach ( var groupName in orderedGroups )
+		{
+			if ( !groupTris.TryGetValue( groupName, out var tris ) || tris.Count < 3 )
+				continue;
+
+			builder.AddMesh( BuildSubMesh( $"{baseName}_{groupName}", material, data, tris ), groupName, 0 );
+			builder.AddMesh( (Mesh)null, groupName, 1 );
+		}
 
 		return true;
 	}
@@ -342,8 +445,9 @@ internal static class Gr2Model
 		return map;
 	}
 
-	static List<Bg3Vertex> ReadVertices( Gr2File file, int vertexDataType, int vertexData, byte[] boneMap )
+	static List<Bg3Vertex> ReadVertices( Gr2File file, int vertexDataType, int vertexData, byte[] boneMap, bool captureBodyCuts, out byte[] vertCutMask )
 	{
+		vertCutMask = null;
 		var result = new List<Bg3Vertex>();
 
 		if ( !file.TryFind( vertexDataType, "Vertices", out _, out var offset ) )
@@ -376,11 +480,16 @@ internal static class Gr2Model
 		var hasNormal = components.TryGetValue( "Normal", out var normalComp );
 		var hasWeights = components.TryGetValue( "BoneWeights", out var weightsComp );
 		var hasIndices = components.TryGetValue( "BoneIndices", out var indicesComp );
+		var hasColor0 = components.TryGetValue( "DiffuseColor0", out var color0Comp ) && captureBodyCuts;
+		if ( hasColor0 )
+			vertCutMask = new byte[count];
 
 		result.Capacity = count;
 		for ( var i = 0; i < count; i++ )
 		{
 			var at = data + i * stride;
+			if ( hasColor0 )
+				vertCutMask[i] = file.ReadByte( at + color0Comp.Offset + 1 );
 
 			var p = ReadVector3( file, at + posComp.Offset ) * UnitScale;
 
@@ -436,6 +545,12 @@ internal static class Gr2Model
 					file.ReadByte( at + weightsComp.Offset + 1 ),
 					file.ReadByte( at + weightsComp.Offset + 2 ),
 					file.ReadByte( at + weightsComp.Offset + 3 ) );
+			}
+			else if ( boneMap is { Length: > 0 } )
+			{
+				// Rigidly-bound single-bone meshes (ears, horns, circlets, helmets) omit per-vertex skinning streams.
+				blendIndices = new Color32( boneMap[0], 0, 0, 0 );
+				blendWeights = new Color32( 255, 0, 0, 0 );
 			}
 
 			result.Add( new Bg3Vertex
