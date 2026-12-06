@@ -13,7 +13,9 @@ public struct Bg3Hair : ISurface
 
 	[Group( "Color" )] float3 HairColor = float3( 0.22, 0.14, 0.09 );
 	[Group( "Color" )] float3 HighlightColor = float3( 0.35, 0.24, 0.16 );
+	[Group( "Color" )] float3 GrayingColor = float3( 0.73, 0.73, 0.73 );
 	[Group( "Color" )] float HighlightIntensity = 0.0;
+	[Group( "Color" )] float GrayingIntensity = 0.0;
 	[Group( "Color" )] float IdContrast = 0.45;
 	[Group( "Color" )] float DepthContrast = 0.55;
 	[Group( "Color" )] float HairRoughness = 0.42;
@@ -34,6 +36,13 @@ public struct Bg3Hair : ISurface
 		float3 tint = i.VertexTint.rgb;
 		bool hasCustomTint = any( abs( tint - float3( 1.0, 1.0, 1.0 ) ) > 0.005 );
 		float3 baseColor = hasCustomTint ? tint : HairColor;
+
+		// Natural salt-and-pepper / silver graying driven by BG3 Graying_Intensity + per-strand ID.
+		if ( GrayingIntensity > 0.001 )
+		{
+			float grayMask = saturate( ( GrayingIntensity - ( 1.0 - mska.r ) * 0.55 ) * 1.8 );
+			baseColor = lerp( baseColor, GrayingColor, grayMask * saturate( GrayingIntensity * 1.2 ) );
+		}
 
 		// Per-strand ID luminance variation (R).
 		float strandVar = lerp( 1.0 - IdContrast * 0.45, 1.0 + IdContrast * 0.45, mska.r );

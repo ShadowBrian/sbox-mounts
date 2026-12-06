@@ -94,6 +94,7 @@ public partial class GameMount : BaseGameMount
 		// Priority decides who wins a path collision, so merge low priority first.
 		_paks.Sort( ( a, b ) => a.Priority != b.Priority ? a.Priority.CompareTo( b.Priority ) : string.CompareOrdinal( a.FileName, b.FileName ) );
 		_files.Clear();
+		_contentBank = null;
 		foreach ( var pak in _paks )
 			foreach ( var entry in pak.Files.Values )
 				_files[entry.Path] = entry;
@@ -230,6 +231,7 @@ public partial class GameMount : BaseGameMount
 
 		_paks.Clear();
 		_files.Clear();
+		_contentBank = null;
 		_textures.Clear();
 		_textureAlpha.Clear();
 		_materials.Clear();
@@ -351,12 +353,13 @@ public partial class GameMount : BaseGameMount
 	/// <summary>Lazily builds the exact VisualBank / MaterialBank / TextureBank index from Content _merged.lsf files.</summary>
 	internal ContentBank EnsureContentBank()
 	{
-		if ( _contentBank is not null )
+		if ( _contentBank is not null && ( _contentBank.Visuals.Count > 0 || _files.Count == 0 ) )
 			return _contentBank;
 
 		lock ( _contentBankLock )
 		{
-			_contentBank ??= ContentBank.Build( _files.Keys, ReadFile );
+			if ( _contentBank is null || ( _contentBank.Visuals.Count == 0 && _files.Count > 0 ) )
+				_contentBank = ContentBank.Build( _files.Keys, ReadFile );
 		}
 
 		return _contentBank;
@@ -494,7 +497,7 @@ public partial class GameMount : BaseGameMount
 	/// Resolves the s&amp;box material for one mesh of a GR2 model using BG3's VisualBank/MaterialBank,
 	/// falling back to filename-based texture matching when no bank entry exists.
 	/// </summary>
-	internal Material ResolveMaterial( string modelPath, string meshName, int bindingIndex )
+	internal Material ResolveMaterial( string modelPath, string meshName, int bindingIndex, IReadOnlyDictionary<string, Vector3> vectorOverrides = null, IReadOnlyDictionary<string, float> scalarOverrides = null )
 	{
 		var bank = EnsureContentBank();
 
@@ -503,19 +506,43 @@ public partial class GameMount : BaseGameMount
 			var materialId = visual.ResolveMaterialId( meshName, bindingIndex );
 			if ( !string.IsNullOrEmpty( materialId ) )
 			{
-				if ( _materials.TryGetValue( materialId, out var cached ) )
+				var hasOverrides = vectorOverrides is { Count: > 0 } || scalarOverrides is { Count: > 0 };
+				if ( !hasOverrides && _materials.TryGetValue( materialId, out var cached ) )
 					return cached;
 
 				if ( bank.Materials.TryGetValue( materialId, out var matDef ) )
 				{
+					if ( hasOverrides )
+						matDef = CloneWithOverrides( matDef, vectorOverrides, scalarOverrides );
+
 					var built = BuildMaterialFromDef( bank, matDef, modelPath, meshName );
-					_materials[materialId] = built;
+					if ( !hasOverrides )
+						_materials[materialId] = built;
 					return built;
 				}
 			}
 		}
 
 		return BuildFallbackMaterial( modelPath, meshName );
+	}
+
+	static ContentBank.MaterialDef CloneWithOverrides( ContentBank.MaterialDef src, IReadOnlyDictionary<string, Vector3> vectorOverrides, IReadOnlyDictionary<string, float> scalarOverrides )
+	{
+		var copy = new ContentBank.MaterialDef
+		{
+			Id = src.Id,
+			Name = src.Name,
+			ShaderFile = src.ShaderFile
+		};
+		foreach ( var (k, v) in src.Texture2Ds ) copy.Texture2Ds[k] = v;
+		foreach ( var (k, v) in src.VirtualTextures ) copy.VirtualTextures[k] = v;
+		foreach ( var (k, v) in src.Scalars ) copy.Scalars[k] = v;
+		foreach ( var (k, v) in src.Vectors ) copy.Vectors[k] = v;
+		if ( vectorOverrides is not null )
+			foreach ( var (k, v) in vectorOverrides ) copy.Vectors[k] = v;
+		if ( scalarOverrides is not null )
+			foreach ( var (k, v) in scalarOverrides ) copy.Scalars[k] = v;
+		return copy;
 	}
 
 	Material BuildMaterialFromDef( ContentBank bank, ContentBank.MaterialDef def, string modelPath, string meshName )
@@ -824,8 +851,13 @@ public partial class GameMount : BaseGameMount
 		if ( TryGetVector( def, out var hi, "Highlight_Color", "Beard_Highlight_Color" ) && hi.LengthSquared > 0.0001f )
 			material.Set( "HighlightColor", hi );
 
+		if ( TryGetVector( def, out var gr, "Hair_Graying_Color", "Beard_Graying_Color", "Hair_Scalp_Graying_Color" ) && gr.LengthSquared > 0.0001f )
+			material.Set( "GrayingColor", gr );
+
 		if ( def.Scalars.TryGetValue( "Highlight_Intensity", out var hiInt ) )
 			material.Set( "HighlightIntensity", hiInt );
+		if ( def.Scalars.TryGetValue( "Graying_Intensity", out var grInt ) || def.Scalars.TryGetValue( "Beard_Graying_Intensity", out grInt ) )
+			material.Set( "GrayingIntensity", grInt );
 		if ( def.Scalars.TryGetValue( "IDContrast", out var idc ) && idc > 0 )
 			material.Set( "IdContrast", idc );
 		if ( def.Scalars.TryGetValue( "ColorDepthContrast", out var cdc ) && cdc > 0 )

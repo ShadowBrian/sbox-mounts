@@ -45,13 +45,39 @@ internal sealed class ContentBank
 
 	public readonly record struct AnimationDef( string Name, string SourceFile, string SkeletonResource );
 
+	public readonly record struct CharacterSlot( string Slot, string VisualResource );
+
+	public sealed class CharacterVisualDef
+	{
+		public string Id { get; init; }
+		public string Name { get; set; }
+		public string BaseVisual { get; set; }
+		public string BodySetVisual { get; set; }
+		public List<CharacterSlot> Slots { get; } = [];
+		public Dictionary<string, Vector3> Vectors { get; } = new( StringComparer.OrdinalIgnoreCase );
+		public Dictionary<string, float> Scalars { get; } = new( StringComparer.OrdinalIgnoreCase );
+		public List<string> PresetIds { get; } = [];
+	}
+
+	public sealed class MaterialPresetDef
+	{
+		public string Id { get; init; }
+		public string Name { get; set; }
+		public Dictionary<string, Vector3> Vectors { get; } = new( StringComparer.OrdinalIgnoreCase );
+		public Dictionary<string, float> Scalars { get; } = new( StringComparer.OrdinalIgnoreCase );
+	}
+
 	public Dictionary<string, string> Textures { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, string> VirtualTextures { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, MaterialDef> Materials { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, VisualDef> Visuals { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, VisualDef> VisualsByFileName { get; } = new( StringComparer.OrdinalIgnoreCase );
+	public Dictionary<string, string> VisualsById { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, string> Skeletons { get; } = new( StringComparer.OrdinalIgnoreCase );
 	public Dictionary<string, List<AnimationDef>> AnimationsBySkeleton { get; } = new( StringComparer.OrdinalIgnoreCase );
+	public Dictionary<string, CharacterVisualDef> CharacterVisuals { get; } = new( StringComparer.OrdinalIgnoreCase );
+	public Dictionary<string, CharacterVisualDef> CharacterVisualsByName { get; } = new( StringComparer.OrdinalIgnoreCase );
+	public Dictionary<string, MaterialPresetDef> MaterialPresets { get; } = new( StringComparer.OrdinalIgnoreCase );
 
 	public bool TryGetVisual( string modelPath, out VisualDef visual )
 	{
@@ -70,7 +96,9 @@ internal sealed class ContentBank
 		Material = 3,
 		Visual = 4,
 		Skeleton = 5,
-		Animation = 6
+		Animation = 6,
+		CharacterVisual = 7,
+		MaterialPreset = 8
 	}
 
 	enum NodeRole : byte
@@ -86,7 +114,18 @@ internal sealed class ContentBank
 		VisualResource,
 		VisualObject,
 		SkeletonResource,
-		AnimationResource
+		AnimationResource,
+		CharVisualResource,
+		CharVisualSlot,
+		CharVisualOverrides,
+		CharVisualVec3,
+		CharVisualScalar,
+		CharVisualPresets,
+		CharVisualPresetObj,
+		PresetResource,
+		PresetContainer,
+		PresetVec3,
+		PresetScalar
 	}
 
 	public static ContentBank Build( IEnumerable<string> filePaths, Func<string, byte[]> readFile )
@@ -122,7 +161,7 @@ internal sealed class ContentBank
 			}
 		}
 
-		Log.Info( $"[bg3] ContentBank indexed {parsed:N0} files in {watch.ElapsedMilliseconds}ms: {bank.Visuals.Count:N0} visuals, {bank.Materials.Count:N0} materials, {bank.Textures.Count:N0} textures, {bank.VirtualTextures.Count:N0} VTs, {bank.Skeletons.Count:N0} skeletons, {bank.AnimationsBySkeleton.Values.Sum( l => l.Count ):N0} gameplay anims." );
+		Log.Info( $"[bg3] ContentBank indexed {parsed:N0} files in {watch.ElapsedMilliseconds}ms: {bank.Visuals.Count:N0} visuals, {bank.Materials.Count:N0} materials, {bank.Textures.Count:N0} textures, {bank.VirtualTextures.Count:N0} VTs, {bank.Skeletons.Count:N0} skeletons, {bank.AnimationsBySkeleton.Values.Sum( l => l.Count ):N0} gameplay anims, {bank.CharacterVisuals.Count:N0} char visuals, {bank.MaterialPresets.Count:N0} presets." );
 		return bank;
 	}
 
@@ -218,6 +257,8 @@ internal sealed class ContentBank
 					"VisualBank" => BankKind.Visual,
 					"SkeletonBank" => BankKind.Skeleton,
 					"AnimationBank" => BankKind.Animation,
+					"CharacterVisualBank" => BankKind.CharacterVisual,
+					"MaterialPresetBank" => BankKind.MaterialPreset,
 					_ => BankKind.None
 				};
 				rootBanks[i] = kind;
@@ -240,6 +281,8 @@ internal sealed class ContentBank
 							BankKind.Visual => NodeRole.VisualResource,
 							BankKind.Skeleton => NodeRole.SkeletonResource,
 							BankKind.Animation => NodeRole.AnimationResource,
+							BankKind.CharacterVisual => NodeRole.CharVisualResource,
+							BankKind.MaterialPreset => NodeRole.PresetResource,
 							_ => NodeRole.None
 						};
 					}
@@ -262,6 +305,42 @@ internal sealed class ContentBank
 					{
 						roles[i] = NodeRole.VisualObject;
 					}
+					else if ( parentRole == NodeRole.CharVisualResource )
+					{
+						roles[i] = lsf.NodeName( i ) switch
+						{
+							"Slots" => NodeRole.CharVisualSlot,
+							"MaterialOverrides" => NodeRole.CharVisualOverrides,
+							_ => NodeRole.None
+						};
+					}
+					else if ( parentRole == NodeRole.CharVisualOverrides )
+					{
+						roles[i] = lsf.NodeName( i ) switch
+						{
+							"Vector3Parameters" => NodeRole.CharVisualVec3,
+							"ScalarParameters" => NodeRole.CharVisualScalar,
+							"MaterialPresets" => NodeRole.CharVisualPresets,
+							_ => NodeRole.None
+						};
+					}
+					else if ( parentRole == NodeRole.CharVisualPresets && lsf.NodeName( i ) == "Object" )
+					{
+						roles[i] = NodeRole.CharVisualPresetObj;
+					}
+					else if ( parentRole == NodeRole.PresetResource && lsf.NodeName( i ) == "Presets" )
+					{
+						roles[i] = NodeRole.PresetContainer;
+					}
+					else if ( parentRole == NodeRole.PresetContainer )
+					{
+						roles[i] = lsf.NodeName( i ) switch
+						{
+							"Vector3Parameters" => NodeRole.PresetVec3,
+							"ScalarParameters" => NodeRole.PresetScalar,
+							_ => NodeRole.None
+						};
+					}
 				}
 			}
 		}
@@ -281,6 +360,11 @@ internal sealed class ContentBank
 		var nodeMatId = new Dictionary<int, string>();
 		var nodeObjId = new Dictionary<int, string>();
 		var nodeSkelRes = new Dictionary<int, string>();
+		var nodeBaseVis = new Dictionary<int, string>();
+		var nodeBodySetVis = new Dictionary<int, string>();
+		var nodeSlot = new Dictionary<int, string>();
+		var nodeVisRes = new Dictionary<int, string>();
+		var nodePresetRes = new Dictionary<int, string>();
 
 		var attrCount = lsf.AttributeCount;
 		for ( var i = 0; i < attrCount; i++ )
@@ -325,6 +409,7 @@ internal sealed class ContentBank
 					break;
 				}
 				case "ParameterName":
+				case "Parameter":
 				{
 					var val = lsf.ReadString( i );
 					if ( !string.IsNullOrEmpty( val ) )
@@ -340,13 +425,13 @@ internal sealed class ContentBank
 				}
 				case "Value":
 				{
-					if ( role == NodeRole.MaterialVec3 )
+					if ( role is NodeRole.MaterialVec3 or NodeRole.CharVisualVec3 or NodeRole.PresetVec3 )
 					{
 						var v = lsf.ReadVector3( i );
 						if ( v.HasValue )
 							nodeVec3[node] = v.Value;
 					}
-					else if ( role == NodeRole.MaterialScalar )
+					else if ( role is NodeRole.MaterialScalar or NodeRole.CharVisualScalar or NodeRole.PresetScalar )
 					{
 						var f = lsf.ReadFloat( i );
 						if ( f.HasValue )
@@ -375,12 +460,49 @@ internal sealed class ContentBank
 						nodeSkelRes[node] = val;
 					break;
 				}
+				case "BaseVisual":
+				{
+					var val = lsf.ReadString( i );
+					if ( !string.IsNullOrEmpty( val ) )
+						nodeBaseVis[node] = val;
+					break;
+				}
+				case "BodySetVisual":
+				{
+					var val = lsf.ReadString( i );
+					if ( !string.IsNullOrEmpty( val ) )
+						nodeBodySetVis[node] = val;
+					break;
+				}
+				case "Slot":
+				{
+					var val = lsf.ReadString( i );
+					if ( !string.IsNullOrEmpty( val ) )
+						nodeSlot[node] = val;
+					break;
+				}
+				case "VisualResource":
+				{
+					var val = lsf.ReadString( i );
+					if ( !string.IsNullOrEmpty( val ) )
+						nodeVisRes[node] = val;
+					break;
+				}
+				case "MaterialPresetResource":
+				{
+					var val = lsf.ReadString( i );
+					if ( !string.IsNullOrEmpty( val ) )
+						nodePresetRes[node] = val;
+					break;
+				}
 			}
 		}
 
-		// First pass: register resources (Textures, VirtualTextures, Materials, Visuals).
+		// First pass: register resources (Textures, VirtualTextures, Materials, Visuals, CharacterVisuals, MaterialPresets).
 		var materialByNode = new Dictionary<int, MaterialDef>();
 		var visualByNode = new Dictionary<int, VisualDef>();
+		var charVisByNode = new Dictionary<int, CharacterVisualDef>();
+		var presetByNode = new Dictionary<int, MaterialPresetDef>();
 
 		for ( var i = 0; i < nodeCount; i++ )
 		{
@@ -421,6 +543,8 @@ internal sealed class ContentBank
 							if ( !string.IsNullOrEmpty( fileName ) )
 								VisualsByFileName.TryAdd( fileName, vis );
 						}
+						if ( nodeIds.TryGetValue( i, out var visId ) )
+							VisualsById[visId] = visSrc;
 						if ( string.IsNullOrEmpty( vis.SkeletonResource ) && nodeSkelRes.TryGetValue( i, out var visSkel ) )
 							vis.SkeletonResource = visSkel;
 						visualByNode[i] = vis;
@@ -444,17 +568,88 @@ internal sealed class ContentBank
 						list.Add( new AnimationDef( animName, animSrc, animSkel ) );
 					}
 					break;
+
+				case NodeRole.CharVisualResource:
+					if ( nodeIds.TryGetValue( i, out var cvId ) )
+					{
+						var cv = new CharacterVisualDef
+						{
+							Id = cvId,
+							Name = nodeNames.GetValueOrDefault( i ),
+							BaseVisual = nodeBaseVis.GetValueOrDefault( i ),
+							BodySetVisual = nodeBodySetVis.GetValueOrDefault( i )
+						};
+						CharacterVisuals[cvId] = cv;
+						if ( !string.IsNullOrEmpty( cv.Name ) )
+							CharacterVisualsByName.TryAdd( cv.Name, cv );
+						charVisByNode[i] = cv;
+					}
+					break;
+
+				case NodeRole.PresetResource:
+					if ( nodeIds.TryGetValue( i, out var prId ) )
+					{
+						var pr = new MaterialPresetDef
+						{
+							Id = prId,
+							Name = nodeNames.GetValueOrDefault( i )
+						};
+						MaterialPresets[prId] = pr;
+						presetByNode[i] = pr;
+					}
+					break;
 			}
 		}
 
-		// Second pass: attach child parameters to Materials and Objects to Visuals.
+		// Second pass: attach child parameters/slots to Materials, Visuals, CharacterVisuals, and MaterialPresets.
 		for ( var i = 0; i < nodeCount; i++ )
 		{
 			var role = roles[i];
-			if ( role is NodeRole.None or NodeRole.TextureResource or NodeRole.VirtualTextureResource or NodeRole.MaterialResource or NodeRole.VisualResource or NodeRole.SkeletonResource or NodeRole.AnimationResource )
+			if ( role is NodeRole.None or NodeRole.TextureResource or NodeRole.VirtualTextureResource or NodeRole.MaterialResource or NodeRole.VisualResource or NodeRole.SkeletonResource or NodeRole.AnimationResource or NodeRole.CharVisualResource or NodeRole.CharVisualOverrides or NodeRole.CharVisualPresets or NodeRole.PresetResource or NodeRole.PresetContainer )
 				continue;
 
 			var parent = lsf.NodeParent( i );
+
+			if ( role == NodeRole.CharVisualSlot )
+			{
+				if ( charVisByNode.TryGetValue( parent, out var cv ) && nodeSlot.TryGetValue( i, out var slot ) && nodeVisRes.TryGetValue( i, out var vr ) )
+					cv.Slots.Add( new CharacterSlot( slot, vr ) );
+				continue;
+			}
+
+			if ( role is NodeRole.CharVisualVec3 or NodeRole.CharVisualScalar )
+			{
+				var owner = lsf.NodeParent( parent );
+				if ( charVisByNode.TryGetValue( owner, out var cv ) && ( !nodeEnabled.TryGetValue( i, out var en ) || en ) && nodeParamName.TryGetValue( i, out var pn ) )
+				{
+					if ( role == NodeRole.CharVisualVec3 && nodeVec3.TryGetValue( i, out var v3 ) )
+						cv.Vectors[pn] = v3;
+					else if ( role == NodeRole.CharVisualScalar && nodeFloat.TryGetValue( i, out var fl ) )
+						cv.Scalars[pn] = fl;
+				}
+				continue;
+			}
+
+			if ( role == NodeRole.CharVisualPresetObj )
+			{
+				var owner = lsf.NodeParent( lsf.NodeParent( parent ) );
+				if ( charVisByNode.TryGetValue( owner, out var cv ) && nodePresetRes.TryGetValue( i, out var prId ) )
+					cv.PresetIds.Add( prId );
+				continue;
+			}
+
+			if ( role is NodeRole.PresetVec3 or NodeRole.PresetScalar )
+			{
+				var owner = lsf.NodeParent( parent );
+				if ( presetByNode.TryGetValue( owner, out var pr ) && ( !nodeEnabled.TryGetValue( i, out var en ) || en ) && nodeParamName.TryGetValue( i, out var pn ) )
+				{
+					if ( role == NodeRole.PresetVec3 && nodeVec3.TryGetValue( i, out var v3 ) )
+						pr.Vectors[pn] = v3;
+					else if ( role == NodeRole.PresetScalar && nodeFloat.TryGetValue( i, out var fl ) )
+						pr.Scalars[pn] = fl;
+				}
+				continue;
+			}
 
 			if ( role == NodeRole.VisualObject )
 			{

@@ -12,12 +12,28 @@ internal static class Gr2Model
 	/// <summary>Granny is Y up with X right; s&amp;box is Z up with X forward.</summary>
 	static readonly Rotation Basis = new( 0.5f, 0.5f, 0.5f, 0.5f );
 
-	public static Model Build( byte[] data, string name, Func<string, int, Material> resolveMaterial = null, IEnumerable<(string Name, Gr2Animation Clip, bool Looping)> animations = null )
+	public static Model Build( byte[] data, string name, Func<string, int, Material> resolveMaterial = null, IEnumerable<(string Name, Gr2Animation Clip, bool Looping)> animations = null, Vector3? alignHeadTo = null )
 	{
 		var file = Gr2File.Open( data );
 		var builder = new ModelBuilder().WithName( name );
 
 		var skeleton = ReadSkeleton( file );
+		if ( alignHeadTo.HasValue && skeleton.NameToIndex.TryGetValue( "Head_M", out var headIdx ) )
+		{
+			var delta = alignHeadTo.Value - skeleton.Bones[headIdx].WorldTransform.Position;
+			if ( delta.LengthSquared > 0.04f )
+			{
+				// Universal BG3 hair meshes author vertices at the character's true world head height
+				// while placing their Head_M bind bone at the skull center (~3.5" higher than body Head_M).
+				// Shifting only the bind skeleton to match body Head_M preserves the vertices' true crown height on BoneMerge.
+				for ( var i = 0; i < skeleton.Bones.Length; i++ )
+				{
+					var b = skeleton.Bones[i];
+					skeleton.Bones[i] = b with { WorldTransform = new Transform( b.WorldTransform.Position + delta, b.WorldTransform.Rotation, b.WorldTransform.Scale ) };
+				}
+			}
+		}
+
 		resolveMaterial ??= ( _, _ ) => CreateMaterial( name );
 
 		var result = AddMeshes( file, builder, name, resolveMaterial, skeleton );
